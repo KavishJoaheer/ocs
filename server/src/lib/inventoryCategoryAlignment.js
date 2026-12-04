@@ -1,5 +1,15 @@
 const { db } = require("../db");
+const { oralDrugCatalogueAdditions } = require("../config/ocsOralDrugsExtension");
 const { recordOcsCatalogExclusion } = require("./ocsCatalogExclusions");
+
+const STOCK_CATALOGUE_RENAMES = [
+  { from: "IV Esomeprazole 80mg", to: "Esomeprazole 40mg" },
+  {
+    from: "IM Nurorubin Forte",
+    to: "IM Nurorubin Forte/Vitapre Plus",
+    folderName: "IM Drugs",
+  },
+];
 
 // Catalogue categories are global. Keep existing warehouse and doctor-bag rows
 // aligned without changing their quantities, batches, prices, or par levels.
@@ -27,6 +37,14 @@ const CATEGORY_RULES = [
     folderName: "Consumable",
   },
   { itemName: "Sachet Monuril", folderName: "Oral Drugs", keepItemKind: true },
+  ...oralDrugCatalogueAdditions.map(({ name, aliases }) => ({
+    itemName: name,
+    aliases,
+    folderName: "Oral Drugs",
+    ensureEverywhere: true,
+    stockAliasesOnly: true,
+    respectArchivedMaster: true,
+  })),
   {
     itemName: "IM Lasilix 20mg",
     aliases: ["Lasilix 20mg (IM/IV)"],
@@ -155,7 +173,6 @@ const RETIRED_OCS_SERVICE_ITEMS = [
 const RETIRED_OCS_WAREHOUSE_ONLY_SKUS = [
   "Supp.Diclowal 12.5mg / 25mg",
   "Supp.Vogalene 5mg",
-  "Celestene 0.05%",
   "Gramocef Syrup (antibiotic)",
   "IV lasilix - each next 20mg",
   "IV Lasilix - first 20mg",
@@ -376,6 +393,41 @@ function globalFolderId(folderName) {
   );
 }
 
+function renameStockCatalogueItem({ from, to, folderName }) {
+  const fromKey = from.toLowerCase();
+  const toKey = to.toLowerCase();
+  const candidates = db.prepare(`
+    SELECT i.id, LOWER(TRIM(i.item_name)) AS name_key, i.item_kind,
+      i.stock_scope, i.owner_doctor_id, i.archived_at, f.name AS folder_name
+    FROM inventory i
+    LEFT JOIN inventory_folders f ON f.id = i.folder_id
+    WHERE LOWER(TRIM(i.item_name)) IN (?, ?)
+      AND (
+        (i.stock_scope = 'ocs' AND i.owner_doctor_id IS NULL)
+        OR (i.stock_scope = 'doctor' AND i.owner_doctor_id IS NOT NULL)
+      )
+  `).all(fromKey, toKey);
+  const legacyRows = candidates.filter((row) =>
+    row.name_key === fromKey && row.item_kind === "stock" && row.archived_at === null
+    && (!folderName || row.folder_name === folderName),
+  );
+  const targetRows = candidates.filter((row) => row.name_key === toKey);
+  const conflicts = legacyRows.filter((legacy) => targetRows.some((target) =>
+    target.stock_scope === legacy.stock_scope
+    && target.owner_doctor_id === legacy.owner_doctor_id
+    && (target.stock_scope === "ocs" || target.archived_at === null),
+  )).length;
+  if (conflicts) return { renamed: 0, conflicts };
+
+  const rename = db.prepare(`
+    UPDATE inventory
+    SET item_name = ?, row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `);
+  for (const row of legacyRows) rename.run(to, row.id);
+  return { renamed: legacyRows.length, conflicts: 0 };
+}
+
 function alignInventoryCategories() {
   const insertRow = db.prepare(`
     INSERT INTO inventory (
@@ -402,18 +454,29 @@ function alignInventoryCategories() {
     SET item_name = ?, folder_id = ?, item_kind = ?, row_version = row_version + 1, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `);
+  const findArchivedMaster = db.prepare(`
+    SELECT id FROM inventory
+    WHERE stock_scope = 'ocs' AND owner_doctor_id IS NULL AND archived_at IS NOT NULL
+      AND LOWER(TRIM(item_name)) = LOWER(TRIM(?))
+  `);
 
   const align = db.transaction(() => {
     let updated = 0;
     let inserted = 0;
     let renamed = 0;
     let conflicts = 0;
+    for (const rule of STOCK_CATALOGUE_RENAMES) {
+      const result = renameStockCatalogueItem(rule);
+      renamed += result.renamed;
+      conflicts += result.conflicts;
+    }
     const locations = [
       { scope: "ocs", ownerDoctorId: null },
       ...db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id").all()
         .map((doctor) => ({ scope: "doctor", ownerDoctorId: Number(doctor.id) })),
     ];
     for (const rule of CATEGORY_RULES) {
+      if (rule.respectArchivedMaster && findArchivedMaster.get(rule.itemName)) continue;
       const folderId = globalFolderId(rule.folderName);
       const itemKind = rule.itemKind || "stock";
       const aliases = Array.isArray(rule.aliases) ? rule.aliases : [];
@@ -421,7 +484,7 @@ function alignInventoryCategories() {
         const candidateNames = [rule.itemName, ...aliases];
         const placeholders = candidateNames.map(() => "LOWER(TRIM(?))").join(", ");
         const findCandidates = db.prepare(`
-          SELECT id, item_name
+          SELECT id, item_name, item_kind
           FROM inventory
           WHERE stock_scope = ?
             AND COALESCE(owner_doctor_id, 0) = ?
@@ -438,7 +501,9 @@ function alignInventoryCategories() {
           const canonical = rows.find(
             (row) => String(row.item_name || "").trim().toLowerCase() === rule.itemName.toLowerCase(),
           );
-          const aliasRows = rows.filter((row) => row !== canonical);
+          const aliasRows = rows.filter((row) =>
+            row !== canonical && (!rule.stockAliasesOnly || row.item_kind === "stock"),
+          );
           if (!canonical && aliasRows.length) {
             renameRow.run(rule.itemName, folderId, itemKind, aliasRows[0].id);
             renamed += 1;
@@ -472,8 +537,10 @@ function alignInventoryCategories() {
         continue;
       }
       updated += Number(updateRows.run(folderId, itemKind, rule.itemName, folderId, itemKind).changes || 0);
-      for (const alias of aliases) {
-        updated += Number(updateRows.run(folderId, itemKind, alias, folderId, itemKind).changes || 0);
+      if (!rule.stockAliasesOnly) {
+        for (const alias of aliases) {
+          updated += Number(updateRows.run(folderId, itemKind, alias, folderId, itemKind).changes || 0);
+        }
       }
       if (itemKind === "service") {
         const hasSellingPrice = Object.prototype.hasOwnProperty.call(rule, "sellingPrice");
@@ -555,6 +622,7 @@ function alignInventoryCategories() {
 
 module.exports = {
   alignInventoryCategories,
+  STOCK_CATALOGUE_RENAMES,
   CATEGORY_RULES,
   RETIRED_OCS_CONSUMABLE_SKUS,
   RETIRED_OCS_IV_COMBINATION_SKUS,

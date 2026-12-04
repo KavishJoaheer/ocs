@@ -5,13 +5,20 @@
  */
 
 const { db, initializeDatabase } = require("../db");
+const { oralDrugCatalogueAdditions } = require("../config/ocsOralDrugsExtension");
 const { renameDoctorBagCatalogue } = require("../lib/doctorBagCatalogueSync");
+const { STOCK_CATALOGUE_RENAMES } = require("../lib/inventoryCategoryAlignment");
 
 const LEGACY_BAG_NAMES = [
   ["Syringe 5ml", "Syringe (5ml)"],
   ["N/S 100ml", "IV N/S 100ml"],
   ["N/S 500ml", "IV N/S 500ml"],
 ];
+const ORAL_DRUG_ADDITION_KEYS = new Set(oralDrugCatalogueAdditions.map(({ name }) => name.toLowerCase()));
+const CATALOGUE_ALIAS_GROUPS = [
+  ...STOCK_CATALOGUE_RENAMES.map(({ from, to }) => [from, to]),
+  ...oralDrugCatalogueAdditions.filter(({ aliases }) => aliases).map(({ name, aliases }) => [name, ...aliases]),
+].map((names) => names.map((name) => name.toLowerCase()));
 
 function getOcsMasterItems() {
   return db
@@ -97,6 +104,8 @@ function upsertDoctorItemFromOcs(doctorId, source, { insertOnly = false } = {}) 
   const minimumQuantity = itemKind === "service" ? 0 : Number(source.minimum_quantity || 0);
   const costPrice = itemKind === "service" ? 0 : Number(source.cost_price || 0);
   const sellingPrice = Number(source.selling_price || 0);
+  const unpricedOralAddition = ORAL_DRUG_ADDITION_KEYS.has(itemName.toLowerCase())
+    && itemKind === "stock" && costPrice === 0 && sellingPrice === 0;
   const existing = findDoctorItem(doctorId, source);
 
   const alignExisting = db.prepare(`
@@ -109,8 +118,8 @@ function upsertDoctorItemFromOcs(doctorId, source, { insertOnly = false } = {}) 
       quantity = CASE WHEN ? = 'service' THEN 0 ELSE quantity END,
       expiry_date = CASE WHEN ? = 'service' THEN NULL ELSE expiry_date END,
       unit = ?,
-      cost_price = ?,
-      selling_price = ?,
+      cost_price = COALESCE(?, cost_price),
+      selling_price = COALESCE(?, selling_price),
       catalogue_key = CASE WHEN ? != '' THEN ? ELSE catalogue_key END,
       is_cost_only = ?,
       attributes = ?,
@@ -136,8 +145,8 @@ function upsertDoctorItemFromOcs(doctorId, source, { insertOnly = false } = {}) 
       itemKind,
       itemKind,
       itemKind === "service" ? "service" : source.unit || "unit",
-      costPrice,
-      sellingPrice,
+      unpricedOralAddition ? null : costPrice,
+      unpricedOralAddition ? null : sellingPrice,
       String(source.catalogue_key || "").trim(),
       String(source.catalogue_key || "").trim(),
       Number(source.is_cost_only || 0) === 1 ? 1 : 0,
@@ -298,6 +307,13 @@ function syncDoctorStockFromOcsSync({ skipInit = false, pruneExtras = true, inse
   const ocsNameKeys = new Set(
     ocsItems.map((item) => String(item.item_name || "").trim().toLowerCase()),
   );
+  const pruneNameKeys = new Set(ocsNameKeys);
+  for (const names of CATALOGUE_ALIAS_GROUPS) {
+    if (names.some((name) => ocsNameKeys.has(name))) {
+      // Preserve aliases when catalogue alignment reports a rename conflict.
+      for (const name of names) pruneNameKeys.add(name);
+    }
+  }
 
   const summary = {
     doctors: doctors.length,
@@ -327,7 +343,7 @@ function syncDoctorStockFromOcsSync({ skipInit = false, pruneExtras = true, inse
       });
 
       if (pruneExtras) {
-        const prune = pruneDoctorItemsNotInOcsCatalog(Number(doctor.id), ocsNameKeys);
+        const prune = pruneDoctorItemsNotInOcsCatalog(Number(doctor.id), pruneNameKeys);
         summary.pruned += prune.archived;
         summary.prune_blocked += prune.blocked;
       }

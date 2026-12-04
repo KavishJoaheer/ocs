@@ -14,6 +14,7 @@ const { ocsConsumablesPdfCatalog } = require("../src/config/ocsConsumablesPdfCat
 const { ocsIVDrugsPdfCatalog } = require("../src/config/ocsIVDrugsPdfCatalog");
 const { ocsPediatricDrugsPdfCatalog } = require("../src/config/ocsPediatricDrugsPdfCatalog");
 const { ocsOralDrugsPdfCatalog } = require("../src/config/ocsOralDrugsPdfCatalog");
+const { ocsOralDrugsExtension } = require("../src/config/ocsOralDrugsExtension");
 const {
   alignInventoryCategories,
   RETIRED_OCS_CONSUMABLE_SKUS,
@@ -23,6 +24,7 @@ const {
   RETIRED_OCS_SERVICE_ITEMS,
   RETIRED_OCS_WAREHOUSE_ONLY_SKUS,
 } = require("../src/lib/inventoryCategoryAlignment");
+const { syncDoctorStockFromOcsSync } = require("../src/scripts/syncDoctorStockFromOcs");
 
 const TARGET_FOLDER = "Catherisation & NGT";
 const TARGET_ITEMS = [
@@ -136,7 +138,7 @@ test("category alignment moves warehouse and doctor rows without changing stock 
   const first = alignInventoryCategories();
   assert.ok(first.updated >= TARGET_ITEMS.length * 3);
   const activeDoctorCount = Number(db.prepare("SELECT COUNT(*) AS count FROM doctors WHERE deleted_at IS NULL").get().count);
-  assert.equal(first.inserted, 7 * (activeDoctorCount + 1));
+  assert.equal(first.inserted, 13 * (activeDoctorCount + 1));
   assert.equal(first.renamed, 3);
   assert.equal(first.conflicts, 0);
 
@@ -943,6 +945,78 @@ test("Sachet Monuril moves from pediatric drugs to oral drugs in the warehouse a
   }
 });
 
+test("new oral drugs are stocked in every catalogue and reuse matching legacy stock records", () => {
+  db.exec("SAVEPOINT oral_drug_additions_test");
+  try {
+    const names = [
+      "Tab Zocin (Azithromycin)", "Sachet Monuril 3g", "Celestene Drops",
+      "Aclav 500mg/62.5mg", "Duphalac Syrup", "Sachet Nugene",
+    ];
+    const doctors = db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id").all();
+    const findStock = db.prepare(`
+      SELECT i.id, i.item_name, i.item_kind, i.quantity, i.minimum_quantity,
+        i.cost_price, i.selling_price, i.owner_doctor_id, i.stock_scope, f.name AS folder_name
+      FROM inventory i JOIN inventory_folders f ON f.id = i.folder_id
+      WHERE i.item_name = ? AND i.archived_at IS NULL
+      ORDER BY i.owner_doctor_id
+    `);
+    const expectedLocations = [["ocs", null], ...doctors.map(({ id }) => ["doctor", id])];
+    for (const name of names) {
+      assert.equal(ocsOralDrugsExtension.filter((row) => row.name === name && row.category === "Oral Drugs").length, 1);
+      const rows = findStock.all(name);
+      assert.deepEqual(rows.map((row) => [row.stock_scope, row.owner_doctor_id]), expectedLocations, name);
+      for (const row of rows) {
+        assert.equal(row.folder_name, "Oral Drugs", name);
+        assert.equal(row.item_kind, "stock", name);
+        assert.deepEqual([row.quantity, row.minimum_quantity, row.cost_price, row.selling_price], [0, 0, 0, 0], name);
+      }
+    }
+
+    const updateLegacyStock = db.prepare(`
+      UPDATE inventory SET item_name = ?, quantity = 4, cost_price = 10, selling_price = 20
+      WHERE id = ?
+    `);
+    const addBatch = db.prepare(`
+      INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost)
+      VALUES (?, 4, '2040-01-01', 10)
+    `);
+    const migratedRows = [
+      ["Sachet Monuril 3g", "Monuril 3g", 0],
+      ["Celestene Drops", "Celestene 0.05%", 1],
+      ["Sachet Nugene", "Nugene -O", 1],
+    ].map(([name, previousName, location]) => {
+      const id = findStock.all(name)[location].id;
+      updateLegacyStock.run(previousName, id);
+      const batchId = Number(addBatch.run(id).lastInsertRowid);
+      return { name, id, batchId };
+    });
+
+    const result = alignInventoryCategories();
+    assert.equal(result.renamed, migratedRows.length);
+    assert.equal(result.inserted, 0);
+    syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
+    for (const { name, id, batchId } of migratedRows) {
+      const row = findStock.all(name).find((item) => item.id === id);
+      assert.deepEqual([row.quantity, row.cost_price, row.selling_price], [4, 10, 20], name);
+      assert.deepEqual(db.prepare("SELECT item_id, quantity_remaining FROM inventory_batches WHERE id = ?").get(batchId), {
+        item_id: id,
+        quantity_remaining: 4,
+      });
+    }
+    const legacyMonurilServices = findStock.all("Sachet Monuril");
+    assert.equal(legacyMonurilServices.length, expectedLocations.length);
+    assert.ok(legacyMonurilServices.every((row) => row.item_kind === "service"));
+    assert.equal(alignInventoryCategories().renamed, 0);
+
+    const archivedItem = findStock.all("Duphalac Syrup")[0];
+    db.prepare("UPDATE inventory SET archived_at = CURRENT_TIMESTAMP WHERE id = ?").run(archivedItem.id);
+    assert.equal(alignInventoryCategories().inserted, 0);
+    assert.equal(findStock.all("Duphalac Syrup").some((row) => row.stock_scope === "ocs"), false);
+  } finally {
+    db.exec("ROLLBACK TO oral_drug_additions_test; RELEASE oral_drug_additions_test");
+  }
+});
+
 test("wound and diabetic foot care procedures move to Services in place without changing other records or prices", () => {
   alignInventoryCategories();
   db.exec("SAVEPOINT wound_services_test");
@@ -1008,5 +1082,99 @@ test("wound and diabetic foot care procedures move to Services in place without 
     assert.deepEqual(db.pragma("foreign_key_check"), []);
   } finally {
     db.exec("ROLLBACK TO wound_services_test; RELEASE wound_services_test");
+  }
+});
+
+test("Esomeprazole rename preserves warehouse and doctor stock and can be retried", () => {
+  db.exec("SAVEPOINT esomeprazole_test");
+  try {
+    const folderId = db.prepare("SELECT id FROM inventory_folders WHERE name = 'IV Drugs' AND owner_doctor_id IS NULL LIMIT 1").get().id;
+    const [{ id: firstDoctor }, { id: secondDoctor }] = db.prepare(
+      "SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id LIMIT 2",
+    ).all();
+    const insertStock = db.prepare(`
+      INSERT INTO inventory (item_name, item_kind, folder_id, stock_scope, owner_doctor_id,
+        quantity, minimum_quantity, unit, cost_price, selling_price)
+      VALUES (?, 'stock', ?, ?, ?, ?, 4, 'unit', 12.5, 25)
+    `);
+    const addBatch = db.prepare(`
+      INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost)
+      VALUES (?, ?, '2040-01-01', 11.5)
+    `);
+    const ids = [
+      ["IV Esomeprazole 80mg", "ocs", null, 31],
+      [" iv esomeprazole 80mg ", "doctor", firstDoctor, 7],
+      ["IV Esomeprazole 80mg", "doctor", secondDoctor, 0],
+    ].map(([name, scope, owner, quantity]) => {
+      const id = Number(insertStock.run(name, folderId, scope, owner, quantity).lastInsertRowid);
+      if (quantity) addBatch.run(id, quantity);
+      return id;
+    });
+    const readRows = () => db.prepare("SELECT * FROM inventory WHERE id IN (?, ?, ?) ORDER BY id").all(...ids);
+    const readBatches = () => db.prepare("SELECT * FROM inventory_batches WHERE item_id IN (?, ?, ?) ORDER BY id").all(...ids);
+    const beforeRows = readRows();
+    const beforeBatches = readBatches();
+
+    assert.equal(alignInventoryCategories().renamed, 3);
+    const renamedRows = readRows();
+    for (const [index, { updated_at, ...row }] of renamedRows.entries()) {
+      const { updated_at: previousUpdatedAt, ...beforeRow } = beforeRows[index];
+      assert.deepEqual(row, { ...beforeRow, item_name: "Esomeprazole 40mg", row_version: beforeRow.row_version + 1 });
+    }
+    assert.deepEqual(readBatches(), beforeBatches);
+    assert.equal(alignInventoryCategories().renamed, 0);
+    assert.deepEqual(readRows(), renamedRows);
+
+    const conflictId = Number(insertStock.run("IV Esomeprazole 80mg", folderId, "doctor", firstDoctor, 8).lastInsertRowid);
+    addBatch.run(conflictId, 8);
+    const conflict = alignInventoryCategories();
+    assert.equal(conflict.renamed, 0);
+    assert.equal(conflict.conflicts, 1);
+    syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
+    assert.deepEqual(db.prepare("SELECT item_name, quantity, archived_at FROM inventory WHERE id = ?").get(conflictId), {
+      item_name: "IV Esomeprazole 80mg",
+      quantity: 8,
+      archived_at: null,
+    });
+    assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE item_id = ?").get(conflictId).quantity_remaining, 8);
+  } finally {
+    db.exec("ROLLBACK TO esomeprazole_test; RELEASE esomeprazole_test");
+  }
+});
+
+test("Nurorubin Forte is renamed in IM stock and keeps existing batches", () => {
+  db.exec("SAVEPOINT nurorubin_test");
+  try {
+    const findFolder = db.prepare("SELECT id FROM inventory_folders WHERE name = ? AND owner_doctor_id IS NULL LIMIT 1");
+    const imFolder = findFolder.get("IM Drugs").id;
+    const oralFolder = findFolder.get("Oral Drugs").id;
+    const [firstDoctor, secondDoctor] = db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id LIMIT 2").all();
+    const insert = db.prepare(`
+      INSERT INTO inventory (item_name, item_kind, folder_id, stock_scope, owner_doctor_id,
+        quantity, minimum_quantity, unit, cost_price, selling_price)
+      VALUES (?, 'stock', ?, ?, ?, 7, 2, 'ampoule', 10, 25)
+    `);
+    const oldName = "IM Nurorubin Forte";
+    const newName = "IM Nurorubin Forte/Vitapre Plus";
+    const warehouseId = Number(insert.run(oldName, imFolder, "ocs", null).lastInsertRowid);
+    const bagId = Number(insert.run(oldName, imFolder, "doctor", firstDoctor.id).lastInsertRowid);
+    const otherFolderId = Number(insert.run(oldName, oralFolder, "doctor", secondDoctor.id).lastInsertRowid);
+    const separatePackId = Number(insert.run("Nurorubin box of 5amp", imFolder, "ocs", null).lastInsertRowid);
+    db.prepare("INSERT INTO inventory_batches (item_id, quantity_remaining, unit_cost) VALUES (?, 7, 10)").run(bagId);
+    const readStock = db.prepare("SELECT item_name, folder_id, quantity, minimum_quantity, unit, cost_price, selling_price FROM inventory WHERE id = ?");
+    const readBatch = db.prepare("SELECT * FROM inventory_batches WHERE item_id = ?");
+    const warehouse = readStock.get(warehouseId);
+    const bag = readStock.get(bagId);
+    const batch = readBatch.get(bagId);
+
+    assert.equal(alignInventoryCategories().renamed, 2);
+    assert.deepEqual(readStock.get(warehouseId), { ...warehouse, item_name: newName });
+    assert.deepEqual(readStock.get(bagId), { ...bag, item_name: newName });
+    assert.deepEqual(readBatch.get(bagId), batch);
+    assert.equal(readStock.get(otherFolderId).item_name, oldName);
+    assert.equal(readStock.get(separatePackId).item_name, "Nurorubin box of 5amp");
+    assert.equal(alignInventoryCategories().renamed, 0);
+  } finally {
+    db.exec("ROLLBACK TO nurorubin_test; RELEASE nurorubin_test");
   }
 });
