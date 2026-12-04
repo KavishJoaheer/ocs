@@ -1,5 +1,7 @@
 const { db } = require("../db");
 const { oralDrugCatalogueAdditions, withdrawnOralDrugNames } = require("../config/ocsOralDrugsExtension");
+const { recordMovementAllocations } = require("./inventoryMovementAllocations");
+const { consumeAllocatedBatches, previewAllocations } = require("./inventoryOperations");
 const { recordOcsCatalogExclusion } = require("./ocsCatalogExclusions");
 
 const STOCK_CATALOGUE_RENAMES = [
@@ -187,13 +189,17 @@ const RETIRED_OCS_CATALOG_ITEMS = [
   ...RETIRED_OCS_SERVICE_ITEMS,
 ];
 
-function writeOffRetiredSkuRow(row, writeOffQty) {
-  db.prepare(`
-    UPDATE inventory_batches
-    SET quantity_remaining = 0,
-        row_version = COALESCE(row_version, 1) + 1
-    WHERE item_id = ? AND quantity_remaining > 0
-  `).run(row.id);
+function writeOffRetiredSkuRow(row, writeOffQty, batchEvidence = null) {
+  if (batchEvidence) {
+    consumeAllocatedBatches(batchEvidence.allocations);
+  } else {
+    db.prepare(`
+      UPDATE inventory_batches
+      SET quantity_remaining = 0,
+          row_version = COALESCE(row_version, 1) + 1
+      WHERE item_id = ? AND quantity_remaining > 0
+    `).run(row.id);
+  }
   db.prepare(`
     UPDATE inventory
     SET quantity = 0,
@@ -208,8 +214,12 @@ function writeOffRetiredSkuRow(row, writeOffQty) {
     performed_by_role: "system",
     stock_scope: row.stock_scope,
     owner_doctor_id: row.owner_doctor_id || null,
+    ...(batchEvidence && {
+      allocations: batchEvidence.allocations,
+      estimated_value: batchEvidence.estimated_value,
+    }),
   });
-  db.prepare(`
+  const movement = db.prepare(`
     INSERT INTO inventory_movements (
       item_id, movement_type, quantity, previous_quantity, next_quantity, doctor_id,
       recorded_by_user_id, note, action_type, reference_type, reference_id, meta_json
@@ -223,6 +233,7 @@ function writeOffRetiredSkuRow(row, writeOffQty) {
     String(row.id),
     metaJson,
   );
+  if (batchEvidence) recordMovementAllocations(movement.lastInsertRowid, batchEvidence.allocations);
   db.prepare(`
     INSERT INTO inventory_audit_logs (
       action_type, item_id, item_name, quantity, reason,
@@ -343,17 +354,26 @@ function retireRemovedOcsCatalogItems() {
         AND i.stock_scope = 'ocs'
         AND i.owner_doctor_id IS NULL
     `);
-    function retireRows(itemName, rows, { writeOffStock = true } = {}) {
+    function retireRows(itemName, rows, { requireBatchEvidence = false } = {}) {
       recordOcsCatalogExclusion(itemName);
       for (const row of rows) {
-        const writeOffQty = Math.max(Number(row.quantity || 0), Number(row.live_batch_quantity || 0));
-        if (Number(row.reserved_quantity || 0) > 0 || (!writeOffStock && writeOffQty > 0)) {
+        const onHand = Number(row.quantity || 0);
+        const batchQty = Number(row.live_batch_quantity || 0);
+        const writeOffQty = Math.max(onHand, batchQty);
+        if (Number(row.reserved_quantity || 0) > 0 || (requireBatchEvidence && onHand !== batchQty)) {
+          blocked += 1;
+          continue;
+        }
+        const batchEvidence = requireBatchEvidence && writeOffQty > 0
+          ? previewAllocations(row.id, writeOffQty, { includeExpired: true })
+          : null;
+        if (batchEvidence && !batchEvidence.can_fulfil) {
           blocked += 1;
           continue;
         }
         leaveRetiredItemOutOfOpenStocktakes(row);
         if (writeOffQty > 0) {
-          writeOffRetiredSkuRow(row, writeOffQty);
+          writeOffRetiredSkuRow(row, writeOffQty, batchEvidence);
           writtenOff += 1;
         }
         archived += Number(db.prepare(`
@@ -370,7 +390,7 @@ function retireRemovedOcsCatalogItems() {
       retireRows(itemName, loadWarehouseRows.all(itemName));
     }
     for (const itemName of withdrawnOralDrugNames) {
-      retireRows(itemName, loadOralStockRows.all(itemName), { writeOffStock: false });
+      retireRows(itemName, loadOralStockRows.all(itemName), { requireBatchEvidence: true });
     }
     return { archived, blocked, written_off: writtenOff };
   })();

@@ -1016,7 +1016,7 @@ test("new oral drugs are stocked in every catalogue and reuse matching legacy st
   }
 });
 
-test("withdrawn oral drugs are archived across locations after stock is reconciled", () => {
+test("withdrawn oral drugs archive with traceable write-offs after stock is reconciled", () => {
   db.exec("SAVEPOINT oral_drug_withdrawals_test");
   try {
     const folder = db.prepare("SELECT id FROM inventory_folders WHERE name = ? AND owner_doctor_id IS NULL LIMIT 1");
@@ -1035,7 +1035,11 @@ test("withdrawn oral drugs are archived across locations after stock is reconcil
     const nugeneBag = Number(insert.run("Nugene O", oralId, "doctor", doctorId, 0).lastInsertRowid);
     const otherFolder = Number(insert.run("Azithro tablets", pediatricId, "ocs", null, 0).lastInsertRowid);
     const sameBrand = db.prepare("SELECT id FROM inventory WHERE item_name = 'Sachet Nugene' AND stock_scope = 'ocs'").get().id;
-    const batchId = Number(db.prepare("INSERT INTO inventory_batches (item_id, quantity_remaining) VALUES (?, 3)").run(nugeneWarehouse).lastInsertRowid);
+    const insertBatch = db.prepare(`
+      INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost)
+      VALUES (?, ?, '2040-01-01', 10)
+    `);
+    const batchId = Number(insertBatch.run(nugeneWarehouse, 2).lastInsertRowid);
     const movementId = Number(db.prepare(`
       INSERT INTO inventory_movements (item_id, movement_type, quantity, previous_quantity, next_quantity)
       VALUES (?, 'out', 1, 1, 0)
@@ -1055,17 +1059,30 @@ test("withdrawn oral drugs are archived across locations after stock is reconcil
     syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
     assert.ok(readItem.get(nugeneBag).archived_at);
 
-    db.prepare("UPDATE inventory SET quantity = 0 WHERE id = ?").run(nugeneWarehouse);
-    db.prepare("UPDATE inventory_batches SET item_id = ? WHERE id = ?").run(nugeneBag, batchId);
+    db.prepare("UPDATE inventory_batches SET quantity_remaining = 3 WHERE id = ?").run(batchId);
+    const reconciled = alignInventoryCategories();
+    assert.equal(reconciled.archived, 1);
+    assert.equal(reconciled.written_off, 1);
+    assert.equal(reconciled.blocked, 0);
+    assert.equal(readItem.get(nugeneWarehouse).quantity, 0);
+    assert.ok(readItem.get(nugeneWarehouse).archived_at);
+    const writeOff = db.prepare(`
+      SELECT id, quantity, previous_quantity, next_quantity FROM inventory_movements
+      WHERE item_id = ? AND reference_type = 'catalogue_retirement'
+    `).get(nugeneWarehouse);
+    assert.deepEqual([writeOff.quantity, writeOff.previous_quantity, writeOff.next_quantity], [3, 3, 0]);
+    assert.deepEqual(db.prepare(`
+      SELECT batch_id, quantity, expiry_date, unit_cost FROM inventory_movement_allocations WHERE movement_id = ?
+    `).all(writeOff.id), [{ batch_id: batchId, quantity: 3, expiry_date: "2040-01-01", unit_cost: 10 }]);
+    assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchId).quantity_remaining, 0);
+
+    const bagBatchId = Number(insertBatch.run(nugeneBag, 3).lastInsertRowid);
     db.prepare("UPDATE inventory SET quantity = 3, archived_at = NULL WHERE id = ?").run(nugeneBag);
-    db.prepare("UPDATE inventory SET archived_at = CURRENT_TIMESTAMP WHERE id = ?").run(nugeneWarehouse);
     syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
     assert.deepEqual(readItem.get(nugeneBag), { quantity: 3, archived_at: null });
-    assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchId).quantity_remaining, 3);
+    assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(bagBatchId).quantity_remaining, 3);
 
-    db.prepare("UPDATE inventory SET quantity = 0 WHERE id = ?").run(nugeneBag);
-    db.prepare("UPDATE inventory_batches SET quantity_remaining = 0 WHERE id = ?").run(batchId);
-    assert.ok(alignInventoryCategories().archived >= 1);
+    assert.equal(alignInventoryCategories().archived, 1);
     assert.ok(readItem.get(nugeneBag).archived_at);
     assert.equal(alignInventoryCategories().archived, 0);
   } finally {
