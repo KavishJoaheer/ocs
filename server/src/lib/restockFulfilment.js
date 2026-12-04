@@ -142,7 +142,7 @@ function reservedQuantityForBatch(batchId, { exceptReservationId = null, exceptR
   return integerQty(row?.total) ?? 0;
 }
 
-function availableToPromise(inventoryId, { exceptRequestId = null } = {}) {
+function availableToPromise(inventoryId, { exceptRequestId = null, usableOn } = {}) {
   const item = db.prepare("SELECT * FROM inventory WHERE id = ?").get(Number(inventoryId));
   if (!item) return 0;
   const [decorated] = decorateInventoryItems([item]);
@@ -162,7 +162,11 @@ function availableToPromise(inventoryId, { exceptRequestId = null } = {}) {
     const usable = Math.max(0, Number(decorated?.usable_on_hand || 0));
     atp = Math.min(usable, atp + (integerQty(own?.total) ?? 0));
   }
-  return Math.max(0, atp);
+  if (usableOn && atp > 0) {
+    const eligible = listAllocatableBatches(inventoryId, { exceptRequestId, usableOn });
+    atp = Math.min(atp, eligible.reduce((sum, batch) => sum + batch.available, 0));
+  }
+  return atp;
 }
 
 function isExpiredBatch(batch, today = getTodayLocal()) {
@@ -177,8 +181,12 @@ function batchUsability(batch, today = getTodayLocal()) {
   return "usable";
 }
 
-function listAllocatableBatches(inventoryId, { exceptRequestId = null } = {}) {
+function stockDateForCollection(collectionDate) {
   const today = getTodayLocal();
+  return collectionDate > today ? collectionDate : today;
+}
+
+function listAllocatableBatches(inventoryId, { exceptRequestId = null, usableOn = getTodayLocal() } = {}) {
   const rows = db
     .prepare(`
       SELECT id, quantity_remaining, expiry_date, unit_cost, is_non_expiring,
@@ -205,22 +213,22 @@ function listAllocatableBatches(inventoryId, { exceptRequestId = null } = {}) {
         ...row,
         reserved,
         available: remaining,
-        expired: isExpiredBatch(row, today),
+        expired: isExpiredBatch(row, usableOn),
         quarantined: isQuarantinedBatch(row),
         missing_expiry:
           !row.expiry_date && Number(row.is_non_expiring || 0) !== 1,
         missing_cost: !(Number(row.unit_cost || 0) > 0),
-        usability: batchUsability(row, today),
+        usability: batchUsability(row, usableOn),
       };
     })
     .filter((row) => !row.expired && !row.quarantined && row.available > 0);
 }
 
-function allocateFefo(inventoryId, quantity, { exceptRequestId = null } = {}) {
+function allocateFefo(inventoryId, quantity, options = {}) {
   let remaining = integerQty(quantity) ?? 0;
   const allocations = [];
   if (remaining <= 0) return allocations;
-  for (const batch of listAllocatableBatches(inventoryId, { exceptRequestId })) {
+  for (const batch of listAllocatableBatches(inventoryId, options)) {
     if (remaining <= 0) break;
     const take = Math.min(remaining, batch.available);
     if (take <= 0) continue;
@@ -551,6 +559,8 @@ function requestItems(requestId) {
 }
 
 function createReservationsForRequest(requestId) {
+  const { collection_date } = db.prepare("SELECT collection_date FROM restock_requests WHERE id = ?").get(requestId);
+  const usableOn = stockDateForCollection(collection_date);
   const items = requestItems(requestId);
   let fulfilment = activeFulfilment(requestId);
   if (!fulfilment) {
@@ -592,7 +602,7 @@ function createReservationsForRequest(requestId) {
       const atp = availableToPromise(ocsItem.id, { exceptRequestId: requestId });
       reserved = Math.min(requested, atp);
       if (reserved > 0) {
-        allocations = allocateFefo(ocsItem.id, reserved, { exceptRequestId: requestId });
+        allocations = allocateFefo(ocsItem.id, reserved, { exceptRequestId: requestId, usableOn });
         reserved = allocations.reduce((sum, row) => sum + (integerQty(row.quantity) ?? 0), 0);
       }
     }
@@ -686,6 +696,8 @@ function replaceReservationsForAmendment(requestId) {
 }
 
 function replaceLineAllocations(requestId, line, allocations) {
+  const { collection_date } = db.prepare("SELECT collection_date FROM restock_requests WHERE id = ?").get(requestId);
+  const usableOn = stockDateForCollection(collection_date);
   const reservation = db
     .prepare(`
       SELECT * FROM inventory_reservations
@@ -704,8 +716,8 @@ function replaceLineAllocations(requestId, line, allocations) {
     if (!batch || Number(batch.item_id) !== Number(line.inventory_id)) {
       throw HttpError(400, `Batch ${allocation.batch_id} is not valid for ${line.item_name}.`);
     }
-    if (isExpiredBatch(batch)) {
-      throw HttpError(400, "Expired batches cannot be allocated.");
+    if (isExpiredBatch(batch, usableOn) || isQuarantinedBatch(batch)) {
+      throw HttpError(400, "Choose batches that are usable on the collection date.");
     }
     const available =
       (integerQty(batch.quantity_remaining) ?? 0) -
@@ -736,21 +748,10 @@ function replaceLineAllocations(requestId, line, allocations) {
       Number(batch.is_non_expiring || 0) === 1 ? 1 : 0,
     );
   }
-  void requestId;
 }
 
 function resolveShortages(requestId) {
-  const previous = db
-    .prepare(`
-      SELECT request_item_id, picked_quantity, fulfilled_quantity
-      FROM restock_request_fulfillment_items
-      WHERE fulfilment_id = (
-        SELECT id FROM restock_request_fulfillments
-        WHERE request_id = ? AND status IN ('open', 'picking')
-        ORDER BY id DESC LIMIT 1
-      )
-    `)
-    .all(Number(requestId));
+  const previous = fulfilmentDetail(requestId)?.items || [];
   const result = replaceReservationsForAmendment(requestId);
   const pickedByItem = new Map(previous.map((row) => [Number(row.request_item_id), row]));
   const fulfilment = activeFulfilment(requestId);
@@ -761,6 +762,15 @@ function resolveShortages(requestId) {
     for (const line of lines) {
       const prev = pickedByItem.get(Number(line.request_item_id));
       if (!prev) continue;
+      const batches = db.prepare(`
+        SELECT rb.batch_id, rb.quantity
+        FROM inventory_reservation_batches rb
+        JOIN inventory_reservations r ON r.id = rb.reservation_id
+        WHERE r.fulfilment_item_id = ? AND r.status = 'active'
+        ORDER BY rb.id ASC
+      `).all(line.id);
+      if (prev.allocations.length !== batches.length || !batches.every((batch, i) =>
+        batch.batch_id === prev.allocations[i].batch_id && batch.quantity === prev.allocations[i].quantity)) continue;
       const reserved = integerQty(line.reserved_quantity) ?? 0;
       const picked = Math.min(integerQty(prev.picked_quantity) ?? 0, reserved);
       const fulfilled = Math.min(integerQty(prev.fulfilled_quantity) ?? 0, reserved);
@@ -996,6 +1006,7 @@ function previewLegacyReconciliation(requestId) {
   let requestedTotal = 0;
   let proposedReservedTotal = 0;
   const inventoryIds = [];
+  const usableOn = stockDateForCollection(request.collection_date);
 
   for (const item of items) {
     const ocsItem = resolveOcsItem(item, { allowNameFallback: !item.inventory_id });
@@ -1007,12 +1018,10 @@ function previewLegacyReconciliation(requestId) {
     let proposedReserved = 0;
     if (ocsItem) {
       inventoryIds.push(Number(ocsItem.id));
-      atp = availableToPromise(ocsItem.id, { exceptRequestId: requestId });
+      atp = availableToPromise(ocsItem.id, { exceptRequestId: requestId, usableOn });
       proposedReserved = Math.min(requested, atp);
       if (proposedReserved > 0) {
-        allocations = allocateFefo(ocsItem.id, proposedReserved, { exceptRequestId: requestId }).filter(
-          (row) => !["expired", "quarantined"].includes(batchUsability(row)),
-        );
+        allocations = allocateFefo(ocsItem.id, proposedReserved, { exceptRequestId: requestId, usableOn });
         proposedReserved = allocations.reduce((sum, row) => sum + (integerQty(row.quantity) ?? 0), 0);
       }
     }
@@ -1400,6 +1409,7 @@ function reconcileLegacyFulfilment(requestId, { actor = {}, reason = "" } = {}) 
 function fulfilmentDetail(requestId) {
   const request = db.prepare("SELECT * FROM restock_requests WHERE id = ?").get(Number(requestId));
   if (!request) return null;
+  const usableOn = stockDateForCollection(request.collection_date);
   const fulfilment = activeFulfilment(requestId) || postedFulfilment(requestId);
   const items = db
     .prepare(`
@@ -1419,7 +1429,7 @@ function fulfilmentDetail(requestId) {
       const batches = reservation
         ? db
             .prepare(`
-              SELECT rb.*, b.quantity_remaining, b.expiry_date AS batch_expiry,
+              SELECT rb.*, b.quantity_remaining, b.expiry_date AS batch_expiry, b.is_non_expiring AS batch_non_expiring,
                 b.unit_cost AS batch_unit_cost, COALESCE(b.status, 'usable') AS batch_status,
                 COALESCE(b.row_version, 1) AS batch_row_version
               FROM inventory_reservation_batches rb
@@ -1430,27 +1440,31 @@ function fulfilmentDetail(requestId) {
             .all(reservation.id)
         : [];
       const atp = line.inventory_id
-        ? availableToPromise(line.inventory_id, { exceptRequestId: requestId })
+        ? availableToPromise(line.inventory_id, {
+            exceptRequestId: requestId,
+            usableOn: ["accepted", "ready"].includes(request.status) ? usableOn : undefined,
+          })
         : 0;
       return {
         ...line,
         reservation_id: reservation?.id || null,
         available_to_promise: atp,
-        allocations: batches.map((batch) => ({
-          batch_id: batch.batch_id,
-          quantity: integerQty(batch.quantity) ?? 0,
-          expiry_date: batch.expiry_date || batch.batch_expiry || null,
-          is_non_expiring: Number(batch.is_non_expiring || 0) === 1,
-          remaining: integerQty(batch.quantity_remaining) ?? 0,
-          unit_cost: toNumber(batch.batch_unit_cost, 0),
-          status: batch.batch_status || "usable",
-          row_version: Number(batch.batch_row_version || 1),
-          usability: batchUsability({
-            expiry_date: batch.expiry_date || batch.batch_expiry,
-            is_non_expiring: batch.is_non_expiring,
+        allocations: batches.map((batch) => {
+          const active = reservation.status === "active";
+          const expiry_date = active ? batch.batch_expiry : batch.expiry_date;
+          const is_non_expiring = Number(active ? batch.batch_non_expiring : batch.is_non_expiring) === 1;
+          return {
+            batch_id: batch.batch_id,
+            quantity: integerLineQty(batch.quantity),
+            expiry_date,
+            is_non_expiring,
+            remaining: integerLineQty(batch.quantity_remaining),
+            unit_cost: toNumber(batch.batch_unit_cost, 0),
             status: batch.batch_status,
-          }),
-        })),
+            row_version: Number(batch.batch_row_version || 1),
+            usability: batchUsability({ expiry_date, is_non_expiring, status: batch.batch_status }, usableOn),
+          };
+        }),
       };
     });
 
@@ -1481,6 +1495,7 @@ function fulfilmentDetail(requestId) {
     Boolean(legacyMeta.insufficient_data);
   const detail = {
     request_id: Number(requestId),
+    collection_date: request.collection_date,
     fulfilment,
     linkage_required: Boolean(linkageRequired),
     reconciliation_required: Boolean(reconciliationRequired),
@@ -1614,6 +1629,48 @@ function assertFulfilmentQuantityInvariants(detail, { requirePickedForReady = fa
   return { totalPicked, totalFulfilled, totalRequested };
 }
 
+function unapprovedPartialPack(detail, repairedQuantities) {
+  return !(
+    detail.partial_approved && String(detail.partial_reason || "").trim().length >= 10
+  ) && detail.items.some((line) =>
+    (repairedQuantities?.get(Number(line.id)) ?? integerLineQty(line.fulfilled_quantity))
+      < integerLineQty(line.requested_quantity));
+}
+
+function packedBatchProblem(detail, collectionDate, repairedQuantities) {
+  const usableOn = stockDateForCollection(collectionDate);
+  for (const line of detail.items) {
+    let remaining = repairedQuantities?.get(Number(line.id)) ?? integerLineQty(line.fulfilled_quantity);
+    for (const batch of line.allocations) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, batch.quantity);
+      if (isExpiredBatch(batch, usableOn) || isQuarantinedBatch(batch)) {
+        return `${line.item_name} has a packed batch that expires before pickup or is quarantined.`;
+      }
+      if (batch.remaining < take) {
+        return `${line.item_name} no longer has enough stock in the packed batches.`;
+      }
+      remaining -= take;
+    }
+    if (remaining > 0) return `${line.item_name} needs batch allocations for all packed units.`;
+  }
+  return "";
+}
+
+function readyPackProblem(detail, collectionDate) {
+  if (detail.linkage_required || detail.fulfilment?.status !== "packed") {
+    return "The request needs to be packed and checked against its reservations.";
+  }
+  const repairedQuantities = readyZeroFulfilledRepair(detail, "ready");
+  if (!repairedQuantities && !detail.items.some((line) => integerLineQty(line.fulfilled_quantity) > 0)) {
+    return "The request needs packed quantities before collection.";
+  }
+  if (unapprovedPartialPack(detail, repairedQuantities)) {
+    return "The packed quantities need partial fulfilment approval.";
+  }
+  return packedBatchProblem(detail, collectionDate, repairedQuantities);
+}
+
 function assertCanMarkReady(requestId) {
   const detail = fulfilmentDetail(requestId);
   if (!detail || detail.linkage_required) {
@@ -1622,34 +1679,13 @@ function assertCanMarkReady(requestId) {
       "This request needs fulfilment linkage before it can be marked ready. Reconcile quantities and batches first.",
     );
   }
-  const hasShortage = (detail.items || []).some((line) => {
-    const shortage = integerLineQty(line.shortage_quantity);
-    const reserved = integerLineQty(line.reserved_quantity);
-    const requested = integerLineQty(line.requested_quantity);
-    return shortage > 0 || reserved < requested;
-  });
-  if (hasShortage && !detail.partial_approved) {
-    throw HttpError(400, "Resolve shortages or approve partial fulfilment before marking supply ready.");
+  if (unapprovedPartialPack(detail)) {
+    throw HttpError(400, "Pack every requested unit or approve partial fulfilment with a reason before marking supply ready.");
   }
-  assertFulfilmentQuantityInvariants(detail, { requirePickedForReady: true });
-  const fullyPicked = (detail.items || []).every((line) => {
-    const reserved = integerLineQty(line.reserved_quantity);
-    const fulfilled = integerLineQty(line.fulfilled_quantity);
-    const picked = integerLineQty(line.picked_quantity);
-    const target = detail.partial_approved ? fulfilled : reserved;
-    if (detail.partial_approved) {
-      return picked >= fulfilled && fulfilled >= 0;
-    }
-    return picked >= target && target > 0;
-  });
-  if (!fullyPicked) {
-    throw HttpError(
-      400,
-      detail.partial_approved
-        ? "Pick every unit that will be fulfilled before marking supply ready."
-        : "Pick every reserved line, or approve partial fulfilment, before marking supply ready.",
-    );
-  }
+  const { totalFulfilled } = assertFulfilmentQuantityInvariants(detail, { requirePickedForReady: true });
+  if (totalFulfilled <= 0) throw HttpError(400, "Pack at least one unit before marking supply ready.");
+  const batchProblem = packedBatchProblem(detail, detail.collection_date);
+  if (batchProblem) throw HttpError(409, `${batchProblem} Refresh reservations and verify the batches before marking supply ready.`);
   return detail;
 }
 
@@ -1669,6 +1705,10 @@ function applyPicking(requestId, { lines = [], partialApproved, partialReason = 
   const existingLines = db
     .prepare("SELECT * FROM restock_request_fulfillment_items WHERE fulfilment_id = ?")
     .all(fulfilment.id);
+  const lineIds = new Set(existingLines.map((line) => line.id));
+  if ([...byId.keys()].some((id) => !lineIds.has(id))) {
+    throw HttpError(409, "Reservations changed. Reopen fulfilment before saving packing quantities.");
+  }
   const request = db.prepare("SELECT * FROM restock_requests WHERE id = ?").get(Number(requestId));
   const willApprovePartial =
     partialApproved === true ||
@@ -1876,7 +1916,7 @@ function consumeLockedAllocations(inventoryId, allocations, fulfilledQty) {
     if (["expired", "quarantined"].includes(usability)) {
       throw HttpError(
         409,
-        "A reserved batch is now expired or quarantined. Reconcile the request before collection.",
+        "A reserved batch is now expired or quarantined. Return the request to preparation before collection.",
       );
     }
     const updated = db.prepare(`
@@ -1893,9 +1933,9 @@ function consumeLockedAllocations(inventoryId, allocations, fulfilledQty) {
     consumed.push({
       batch_id: allocation.batch_id,
       quantity: take,
-      expiry_date: allocation.expiry_date || batch.expiry_date || null,
+      expiry_date: batch.expiry_date || null,
       unit_cost: toNumber(batch.unit_cost, 0),
-      is_non_expiring: Number(allocation.is_non_expiring || batch.is_non_expiring || 0) === 1 ? 1 : 0,
+      is_non_expiring: Number(batch.is_non_expiring || 0) === 1 ? 1 : 0,
     });
     remaining -= take;
   }
@@ -1998,18 +2038,12 @@ function postCollectionTransfer({ request, actor }) {
 
   restoreReadyFulfilledQuantitiesForCollection(request, actor);
   const detail = assertRequestCollectable(request);
-  assertFulfilmentQuantityInvariants(detail, { requirePickedForReady: true });
-  const totals = (detail.items || []).reduce(
-    (acc, line) => {
-      acc.requested += integerLineQty(line.requested_quantity);
-      acc.fulfilled += integerLineQty(line.fulfilled_quantity);
-      acc.picked += integerLineQty(line.picked_quantity);
-      return acc;
-    },
-    { requested: 0, fulfilled: 0, picked: 0 },
-  );
-  if (totals.requested > 0 && totals.fulfilled <= 0) {
+  const { totalRequested, totalFulfilled } = assertFulfilmentQuantityInvariants(detail, { requirePickedForReady: true });
+  if (totalRequested > 0 && totalFulfilled <= 0) {
     throw HttpError(409, "A non-zero supply request cannot be completed with a zero-quantity transfer.");
+  }
+  if (unapprovedPartialPack(detail)) {
+    throw HttpError(409, "The packed quantities need partial fulfilment approval. Return the request to preparation before collection.");
   }
   if (String(detail.fulfilment?.status) !== "packed") {
     throw HttpError(409, "This request must be packed before collection can be confirmed.");
@@ -2457,6 +2491,7 @@ module.exports = {
   postCollectionTransfer,
   previewLegacyReconciliation,
   productivityMetrics,
+  readyPackProblem,
   reconcileLegacyFulfilment,
   reduceReservationsForCorrection,
   releaseReservations,

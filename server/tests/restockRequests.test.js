@@ -18,6 +18,7 @@ const { createApp } = require("../src/app");
 const { db, migrateRestockRequestsSchemaIfNeeded } = require("../src/db");
 const { isValidCollectionDate } = require("../src/lib/collectionDays");
 const { shouldDeliverSupplyRequestEvent } = require("../src/lib/inventoryRealtime");
+const { getTodayLocal, offsetLocalDate } = require("../src/lib/utils");
 
 let server;
 let baseUrl;
@@ -36,13 +37,9 @@ let readyId;
 let otherDoctorReadyId;
 
 function nextCollectionIso(skip = 0) {
-  const start = new Date();
   let found = 0;
   for (let i = 1; i < 28; i += 1) {
-    const date = new Date(
-      Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() + i),
-    );
-    const iso = date.toISOString().slice(0, 10);
+    const iso = offsetLocalDate(i);
     if (!isValidCollectionDate(iso)) continue;
     if (found === skip) return iso;
     found += 1;
@@ -116,6 +113,27 @@ async function pickReservedThenReady(requestId, token) {
     token,
     body: { status: "ready" },
   });
+}
+
+async function requestFromTestBatches(itemName, expiryDates, pickupDate = collectionDate) {
+  const itemId = Number(db.prepare(`
+    INSERT INTO inventory (item_name, quantity, minimum_quantity, unit, cost_price, selling_price, stock_scope)
+    VALUES (?, ?, 0, 'unit', 1, 2, 'ocs')
+  `).run(itemName, expiryDates.length * 5).lastInsertRowid);
+  const addBatch = db.prepare(`
+    INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost, is_non_expiring)
+    VALUES (?, 5, ?, 1, 0)
+  `);
+  const batchIds = expiryDates.map((date) => Number(addBatch.run(itemId, date).lastInsertRowid));
+  const created = await api("POST", "/api/restock-requests", {
+    token: doctorToken,
+    body: { collection_date: pickupDate, items: [{ inventory_id: itemId, item_name: itemName, quantity: 5 }] },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const route = `/api/restock-requests/${created.data.request.id}`;
+  const accepted = await api("PATCH", route, { token: operatorToken, body: { status: "accepted" } });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
+  return { request: accepted.data.request, route, itemId, batchIds };
 }
 
 function startSseListener(streamToken) {
@@ -1528,4 +1546,133 @@ test("reconciliation preview token covers batch quantity expiry quarantine and a
     db.prepare("SELECT COUNT(*) AS count FROM restock_request_events WHERE request_id = ? AND event_type = 'fulfilment_reconciled'").get(concurrent.requestId).count,
     1,
   );
+});
+
+test("an underpacked request requires partial approval even when every requested unit was reserved and picked", async () => {
+  const { request, route, itemId } = await requestFromTestBatches("Underpacked with sufficient stock", [collectionDateTwo]);
+  const [line] = request.fulfilment.items;
+  assert.equal(line.reserved_quantity, 5);
+  assert.equal(line.shortage_quantity, 0);
+  const lines = [{ id: line.id, picked_quantity: 5, fulfilled_quantity: 2 }];
+  const saved = await api("PATCH", `${route}/fulfilment`, { token: operatorToken, body: { lines } });
+  assert.equal(saved.status, 200);
+  const ready = await api("PATCH", route, { token: operatorToken, body: { status: "ready" } });
+  assert.equal(ready.status, 400);
+  assert.match(ready.data.error, /approve partial fulfilment/);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 5);
+  assert.equal(db.prepare("SELECT status FROM restock_requests WHERE id = ?").get(request.id).status, "accepted");
+
+  // Reproduce a Ready record created before the packing check existed.
+  db.prepare("UPDATE restock_request_fulfillments SET status = 'packed' WHERE id = ?").run(request.fulfilment.fulfilment.id);
+  db.prepare("UPDATE restock_requests SET status = 'ready' WHERE id = ?").run(request.id);
+  const blockedCollection = await api("PATCH", route, { token: operatorToken, body: { status: "completed" } });
+  assert.equal(blockedCollection.status, 409);
+  assert.match(blockedCollection.data.error, /partial fulfilment approval/);
+  const reset = await api("POST", `${route}/reschedule`, {
+    token: operatorToken,
+    body: { return_to_preparation: true, expected_updated_at: request.updated_at },
+  });
+  assert.equal(reset.status, 200, JSON.stringify(reset.data));
+  const [replacement] = reset.data.request.fulfilment.items;
+  assert.equal(replacement.picked_quantity, 0);
+  assert.equal(reset.data.request.timeline.at(-1).event_type, "returned_to_preparation");
+  const stalePacking = await api("PATCH", `${route}/fulfilment`, { token: operatorToken, body: { lines } });
+  assert.equal(stalePacking.status, 409);
+
+  const approval = await api("PATCH", `${route}/fulfilment`, {
+    token: operatorToken,
+    body: {
+      lines: [{ ...lines[0], id: replacement.id }],
+      partial_approved: true,
+      partial_reason: "Doctor requested the first two units for pickup.",
+    },
+  });
+  assert.equal(approval.status, 200);
+  const approvedReady = await api("PATCH", route, { token: operatorToken, body: { status: "ready" } });
+  assert.equal(approvedReady.status, 200, JSON.stringify(approvedReady.data));
+  const collected = await api("PATCH", route, { token: operatorToken, body: { status: "completed" } });
+  assert.equal(collected.status, 200, JSON.stringify(collected.data));
+  assert.equal(collected.data.request.fulfilment.items[0].fulfilled_quantity, 2);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 3);
+});
+
+test("reservation and Ready checks use the pickup date and the current batch expiry", async () => {
+  const { request, route, batchIds } = await requestFromTestBatches(
+    "Batch eligibility at pickup", [collectionDate, collectionDateTwo, offsetLocalDate(90)], collectionDateTwo,
+  );
+  assert.deepEqual(request.fulfilment.items[0].allocations.map((batch) => batch.batch_id), [batchIds[1]]);
+  db.prepare("UPDATE inventory_batches SET expiry_date = ? WHERE id = ?").run(collectionDate, batchIds[1]);
+  const ready = await pickReservedThenReady(request.id, operatorToken);
+  assert.equal(ready.status, 409);
+  assert.match(ready.data.error, /expires before pickup/);
+
+  const refreshed = await api("PATCH", `${route}/fulfilment`, {
+    token: operatorToken, body: { resolve_shortages: true },
+  });
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.data));
+  const [line] = refreshed.data.fulfilment.items;
+  assert.deepEqual(line.allocations.map((batch) => batch.batch_id), [batchIds[2]]);
+  assert.equal(line.picked_quantity, 0);
+  assert.equal(line.fulfilled_quantity, 0);
+  const repacked = await pickReservedThenReady(request.id, operatorToken);
+  assert.equal(repacked.status, 200, JSON.stringify(repacked.data));
+});
+
+test("operator reschedules a usable pack with an audit trail and no stock movement", async () => {
+  const { request, itemId, route } = await requestFromTestBatches("Reschedule and hold pack", [collectionDateTwo]);
+  const ready = await pickReservedThenReady(request.id, operatorToken);
+  assert.equal(ready.status, 200);
+  const body = { collection_date: collectionDateTwo, expected_updated_at: ready.data.request.updated_at };
+  const forbidden = await api("POST", `${route}/reschedule`, { token: doctorToken, body });
+  assert.equal(forbidden.status, 403);
+  const invalid = await api("POST", `${route}/reschedule`, {
+    token: operatorToken, body: { ...body, collection_date: getTodayLocal() },
+  });
+  assert.equal(invalid.status, 400);
+  const rescheduled = await api("POST", `${route}/reschedule`, { token: operatorToken, body });
+  assert.equal(rescheduled.status, 200, JSON.stringify(rescheduled.data));
+  const updated = rescheduled.data.request;
+  assert.equal(updated.status, "ready");
+  assert.equal(updated.collection_date, collectionDateTwo);
+  assert.equal(updated.ready_at, ready.data.request.ready_at);
+  assert.equal(updated.fulfilment.items[0].reservation_id, ready.data.request.fulfilment.items[0].reservation_id);
+  assert.equal(updated.receipt_available, false);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 5);
+  const event = updated.timeline.at(-1);
+  assert.equal(event.event_type, "collection_rescheduled");
+  assert.equal(event.previous_collection_date, collectionDate);
+  assert.equal(event.collection_date, collectionDateTwo);
+  const retry = await api("POST", `${route}/reschedule`, { token: operatorToken, body });
+  assert.equal(retry.status, 409);
+  const observed = await api("GET", route, { token: doctorToken });
+  assert.equal(observed.data.request.collection_date, collectionDateTwo);
+  assert.equal(observed.data.request.timeline.filter((e) => e.event_type === "collection_rescheduled").length, 1);
+});
+
+test("rescheduling past a packed batch's expiry sends the request back for repacking", async () => {
+  const { request, itemId, route, batchIds } = await requestFromTestBatches(
+    "Reschedule and repack", [collectionDate, collectionDateTwo],
+  );
+  const ready = await pickReservedThenReady(request.id, operatorToken);
+  assert.equal(ready.status, 200);
+  assert.equal(ready.data.request.fulfilment.items[0].allocations[0].batch_id, batchIds[0]);
+  const rescheduled = await api("POST", `${route}/reschedule`, {
+    token: operatorToken,
+    body: { collection_date: collectionDateTwo, expected_updated_at: ready.data.request.updated_at },
+  });
+  assert.equal(rescheduled.status, 200, JSON.stringify(rescheduled.data));
+  const updated = rescheduled.data.request;
+  assert.equal(updated.status, "accepted");
+  assert.equal(updated.collection_date, collectionDateTwo);
+  assert.equal(updated.ready_at, null);
+  assert.equal(updated.fulfilment.items[0].allocations[0].batch_id, batchIds[1]);
+  assert.equal(updated.fulfilment.items[0].picked_quantity, 0);
+  assert.equal(updated.receipt_available, false);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 10);
+  const repacked = await pickReservedThenReady(request.id, operatorToken);
+  assert.equal(repacked.status, 200, JSON.stringify(repacked.data));
+  const collected = await api("PATCH", route, { token: operatorToken, body: { status: "completed" } });
+  assert.equal(collected.status, 200, JSON.stringify(collected.data));
+  assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchIds[0]).quantity_remaining, 5);
+  assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchIds[1]).quantity_remaining, 0);
 });

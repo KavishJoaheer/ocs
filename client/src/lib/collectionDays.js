@@ -2,34 +2,25 @@ const VALID_COLLECTION_WEEKDAYS = [1, 3, 5, 6]; // Mon, Wed, Fri, Sat
 const COLLECTION_WINDOW_DAYS_AHEAD = 21;
 const DEFAULT_VALID_DAY_COUNT = 4;
 
-function pad(value) {
-  return String(value).padStart(2, "0");
-}
-
-function toIsoDate(date) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function formatCollectionLabel(date) {
-  try {
-    return date.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
-  } catch {
-    return toIsoDate(date);
-  }
-}
+const collectionLabel = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "UTC",
+  weekday: "short",
+  day: "numeric",
+  month: "short",
+});
 
 export function getValidCollectionDays(count = DEFAULT_VALID_DAY_COUNT) {
   const dates = [];
-  const checkDate = new Date();
+  const checkDate = new Date(Date.now() + 4 * 60 * 60 * 1000);
   let safetyCounter = 0;
   while (dates.length < count && safetyCounter < COLLECTION_WINDOW_DAYS_AHEAD) {
-    checkDate.setDate(checkDate.getDate() + 1);
+    checkDate.setUTCDate(checkDate.getUTCDate() + 1);
     safetyCounter += 1;
-    if (VALID_COLLECTION_WEEKDAYS.includes(checkDate.getDay())) {
+    if (VALID_COLLECTION_WEEKDAYS.includes(checkDate.getUTCDay())) {
       dates.push({
-        formatted: formatCollectionLabel(checkDate),
-        iso: toIsoDate(checkDate),
-        weekday: checkDate.getDay(),
+        formatted: collectionLabel.format(checkDate),
+        iso: checkDate.toISOString().slice(0, 10),
+        weekday: checkDate.getUTCDay(),
       });
     }
   }

@@ -55,9 +55,25 @@ export function supplyRequestStatusLabel(status, role = "doctor") {
 }
 
 export function supplyRequestStatusLabelForUser(request, role = "doctor") {
+  if (role === "doctor" && request?.status === "ready" && supplyRequestShortPackLines(request).length) {
+    return "Supply Partially Ready";
+  }
   const labels = request?.status_labels;
   if (labels && labels[role]) return labels[role];
   return supplyRequestStatusLabel(request?.status, role);
+}
+
+export function supplyRequestPackedQuantity(request, line) {
+  return Number(request.fulfilment?.automatic_collection_repair_available
+    ? line.picked_quantity
+    : line.fulfilled_quantity || 0);
+}
+
+export function supplyRequestShortPackLines(request) {
+  if (!["ready", "completed"].includes(request?.status)) return [];
+  return (request.fulfilment?.items || []).filter(
+    (line) => supplyRequestPackedQuantity(request, line) < Number(line.requested_quantity),
+  );
 }
 
 export function formatSupplyRequestCollectionDay(collectionDate) {

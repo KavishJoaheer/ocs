@@ -1,5 +1,6 @@
 const express = require("express");
 const { db } = require("../db");
+const { getTodayLocal } = require("../lib/utils");
 const {
   describeValidCollectionDays,
   getWeekdayForIsoDate,
@@ -39,6 +40,7 @@ const {
   postCollectionTransfer,
   previewLegacyReconciliation,
   productivityMetrics,
+  readyPackProblem,
   reconcileLegacyFulfilment,
   releaseReservations,
   replaceReservationsForAmendment,
@@ -392,6 +394,10 @@ function serializeRequest(row, extras = {}) {
       role: event.actor_role,
       reason: event.reason || "",
       status: event.new_status,
+      ...(event.event_type === EVENT_TYPES.rescheduled ? {
+        previous_collection_date: event.metadata?.previous_collection_date,
+        collection_date: event.metadata?.collection_date,
+      } : {}),
     })),
     status_labels: {
       doctor: supplyRequestStatusLabel(status, "doctor"),
@@ -890,6 +896,17 @@ function notifyBestEffort(fn, label) {
   void fn().catch((error) => {
     console.warn(`[push] ${label}:`, error?.message || error);
   });
+}
+
+function partialPackNotification(request) {
+  const shortLines = (request.fulfilment?.items || []).filter(
+    (line) => line.fulfilled_quantity < line.requested_quantity,
+  );
+  if (!shortLines.length || request.fulfilment.automatic_collection_repair_available) return "";
+  const quantities = shortLines.slice(0, 2).map(
+    (line) => `${line.item_name.slice(0, 40)} (${line.fulfilled_quantity} of ${line.requested_quantity})`,
+  );
+  return `${quantities.join(", ")}${shortLines.length > 2 ? ` and ${shortLines.length - 2} more` : ""}.`;
 }
 
 router.get("/", (req, res) => {
@@ -1915,11 +1932,14 @@ router.patch("/:id", (req, res) => {
   if (nextStatus === "ready") {
     const doctorUserId = getDoctorUserId(updated.doctor_id);
     if (doctorUserId) {
+      const partial = partialPackNotification(updated);
       notifyBestEffort(
         () =>
           sendPushToUser(doctorUserId, {
-            title: "Supply Ready",
-            body: `Your restock request is ready. Pick it up on ${updated.collection_date}.`,
+            title: partial ? "Supply Partially Ready" : "Supply Ready",
+            body: partial
+              ? `Pickup on ${updated.collection_date}. Packed ${partial} Open your request for all quantities.`
+              : `Your restock request is ready. Pick it up on ${updated.collection_date}.`,
             url: "/supply-requests",
             icon: "/icon-192.png",
             tag: `restock-request-${requestId}-ready`,
@@ -1964,6 +1984,100 @@ router.patch("/:id", (req, res) => {
   return res.json({ request: updated });
 });
 
+router.post("/:id/reschedule", (req, res) => {
+  if (req.auth?.role !== "operator") {
+    return res.status(403).json({ error: "Only operators can change pickup plans for ready supplies." });
+  }
+  const requestId = Number(req.params.id);
+  const newDate = String(req.body?.collection_date || "").trim();
+  const repack = req.body?.return_to_preparation === true;
+  if (!Number.isSafeInteger(requestId) || requestId <= 0) {
+    return res.status(400).json({ error: "Invalid supply request id." });
+  }
+  if ((!newDate && !repack) || (newDate && (!isValidCollectionDate(newDate) || newDate <= getTodayLocal()))) {
+    return res.status(400).json({ error: `Choose a future collection date on one of these days: ${describeValidCollectionDays()}.` });
+  }
+
+  let outcome;
+  try {
+    outcome = db.transaction(() => {
+      const request = db.prepare("SELECT * FROM restock_requests WHERE id = ?").get(requestId);
+      if (!request) throw new HttpError(404, "Supply request not found.");
+      if (request.status !== "ready" || request.transfer_transaction_id) {
+        throw new HttpError(409, "Only requests awaiting collection can be rescheduled or returned to preparation.");
+      }
+      if (req.body?.expected_updated_at !== request.updated_at) {
+        throw new HttpError(409, "This request changed. Reopen the details and try again.");
+      }
+
+      const collectionDate = newDate || request.collection_date;
+      if (collectionDate === request.collection_date && !repack) {
+        throw new HttpError(400, "Choose a different collection date.");
+      }
+      const detail = fulfilmentDetail(requestId);
+      const reason = repack ? "Operator requested repacking." : readyPackProblem(detail, collectionDate);
+      const status = reason ? "accepted" : "ready";
+
+      db.prepare(`
+        UPDATE restock_requests
+        SET collection_date = ?, collection_day = ?, status = ?,
+          updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+        WHERE id = ?
+      `).run(collectionDate, newDate ? getWeekdayForIsoDate(newDate) : request.collection_day, status, requestId);
+
+      let reservation;
+      if (status === "accepted") {
+        db.prepare(`
+          UPDATE restock_requests
+          SET ready_at = NULL, ready_by_user_id = NULL, fulfilment_locked_at = NULL,
+            partial_fulfilment_approved = 0, partial_fulfilment_reason = ''
+          WHERE id = ?
+        `).run(requestId);
+        reservation = replaceReservationsForAmendment(requestId);
+      }
+
+      const actor = actorFromAuth(req.auth);
+      recordEvent({
+        requestId,
+        eventType: newDate ? EVENT_TYPES.rescheduled : EVENT_TYPES.returnedToPreparation,
+        previousStatus: "ready",
+        newStatus: status,
+        actor,
+        reason,
+        metadata: {
+          previous_collection_date: request.collection_date,
+          collection_date: collectionDate,
+          reservation_lines: reservation?.lines,
+        },
+      });
+      return { request: getRequestById(requestId), reason };
+    }).immediate();
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    throw error;
+  }
+
+  const { request, reason } = outcome;
+  const doctorUserId = getDoctorUserId(request.doctor_id);
+  if (doctorUserId) {
+    const partial = request.status === "ready" ? partialPackNotification(request) : "";
+    const body = newDate && request.status === "accepted"
+      ? `Target pickup is ${request.collection_date}. We’ll let you know when your supply is ready.`
+      : request.status === "ready"
+        ? `Your ${partial ? "partial pack" : "supply"} is ready for pickup on ${request.collection_date}.`
+        : "Your supply is back in preparation. We’ll let you know when it is ready.";
+    notifyBestEffort(() => sendPushToUser(doctorUserId, {
+      title: newDate ? "Supply pickup rescheduled" : "Supply back in preparation",
+      body,
+      url: "/supply-requests",
+      icon: "/icon-192.png",
+      tag: `restock-request-${requestId}-collection-plan`,
+    }), "restock pickup update notify failed");
+  }
+  broadcastSupplyRequestChange(request.doctor_id);
+  return res.json({ request, repack_reason: reason });
+});
+
 router.patch("/:id/fulfilment", (req, res) => {
   const role = req.auth?.role;
   if (role !== "operator" && role !== "admin") {
@@ -1994,6 +2108,10 @@ router.patch("/:id/fulfilment", (req, res) => {
 
   try {
     const detail = db.transaction(() => {
+      const current = db.prepare("SELECT status FROM restock_requests WHERE id = ?").get(requestId);
+      if (current?.status !== existing.status) {
+        throw new HttpError(409, "This request changed. Reopen fulfilment and try again.");
+      }
       let next = null;
       if (req.body?.resolve_shortages) {
         const resolved = resolveShortages(requestId);
@@ -2009,7 +2127,7 @@ router.patch("/:id/fulfilment", (req, res) => {
         });
       }
       next = applyPicking(requestId, {
-        lines: Array.isArray(req.body?.lines) ? req.body.lines : [],
+        lines: !req.body?.resolve_shortages && Array.isArray(req.body?.lines) ? req.body.lines : [],
         partialApproved: Object.prototype.hasOwnProperty.call(req.body || {}, "partial_approved")
           ? Boolean(req.body.partial_approved)
           : Object.prototype.hasOwnProperty.call(req.body || {}, "partialApproved")
@@ -2035,7 +2153,7 @@ router.patch("/:id/fulfilment", (req, res) => {
         },
       });
       return next;
-    })();
+    }).immediate();
     const updated = getRequestById(requestId);
     if (fulfilmentOverride.override) {
       notifyBestEffort(

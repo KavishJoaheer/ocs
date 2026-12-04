@@ -22,7 +22,8 @@ import {
   describeSupplyRequestItems,
   formatSupplyRequestCollectionDay,
   formatSupplyRequestTimestamp,
-  supplyRequestStatusLabel,
+  supplyRequestPackedQuantity,
+  supplyRequestStatusLabelForUser,
   supplyRequestStatusTone,
 } from "../lib/supplyRequests.js";
 import { cx } from "../lib/utils.js";
@@ -386,7 +387,7 @@ function DoctorSupplyRequestsPage() {
           ) : (
             <div className="flex flex-col gap-3.5 px-1">
               {displayableRequests.map((request) => {
-                const statusLabel = supplyRequestStatusLabel(request.status, "doctor");
+                const statusLabel = supplyRequestStatusLabelForUser(request, "doctor");
                 const pendingAmendment = request.pending_amendment;
                 const latestAmendment = request.latest_amendment;
                 const busy = updatingId === request.id;
@@ -441,9 +442,10 @@ function DoctorSupplyRequestsPage() {
                       <div className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
                         {(request.fulfilment.items || []).map((line) => (
                           <p key={line.id || line.item_name}>
-                            {line.item_name}: requested {line.requested_quantity} · expected{" "}
-                            {line.fulfilled_quantity || line.reserved_quantity}
-                            {Number(line.shortage_quantity || 0) > 0
+                            {line.item_name} · {request.status === "ready"
+                              ? `${supplyRequestPackedQuantity(request, line)} of ${line.requested_quantity} packed`
+                              : `${line.reserved_quantity} of ${line.requested_quantity} reserved`}
+                            {request.status === "accepted" && Number(line.shortage_quantity || 0) > 0
                               ? ` · short ${line.shortage_quantity}`
                               : ""}
                           </p>
@@ -739,7 +741,7 @@ function DoctorSupplyRequestsPage() {
                       supplyRequestStatusTone(request.status),
                     )}
                   >
-                    {supplyRequestStatusLabel(request.status, "doctor")}
+                    {supplyRequestStatusLabelForUser(request, "doctor")}
                   </span>
                 </div>
                 {request.note ? (

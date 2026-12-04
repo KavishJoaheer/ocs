@@ -5,13 +5,16 @@ import toast from "react-hot-toast";
 import Modal from "./Modal.jsx";
 import TransferReceiptModal from "./inventory/TransferReceiptModal.jsx";
 import { api, ApiError } from "../lib/api.js";
+import { getValidCollectionDays } from "../lib/collectionDays.js";
+import { notifySupplyRequestsUpdated } from "../lib/inventorySync.js";
 import {
   fetchSupplyRequestDetail,
   supplyRequestOverdueDays,
+  supplyRequestPackedQuantity,
   formatSupplyRequestCollectionDay,
   formatSupplyRequestTimestamp,
   getSupplyRequestActions,
-  supplyRequestStatusLabel,
+  supplyRequestStatusLabelForUser,
   supplyRequestStatusTone,
 } from "../lib/supplyRequests.js";
 import { printTransferReceipt } from "../lib/transferReceipt.js";
@@ -76,6 +79,8 @@ export default function SupplyRequestDetailDrawer({
   const [followUpNote, setFollowUpNote] = useState('');
   const [takeOwnership, setTakeOwnership] = useState(false);
   const [savingFollowUp, setSavingFollowUp] = useState(false);
+  const [pickupDate, setPickupDate] = useState("");
+  const [savingPickupPlan, setSavingPickupPlan] = useState(false);
   const [receipt, setReceipt] = useState(null);
   const [receiptError, setReceiptError] = useState("");
   const [receiptOpen, setReceiptOpen] = useState(false);
@@ -97,6 +102,7 @@ export default function SupplyRequestDetailDrawer({
   }
 
   useEffect(() => {
+    setPickupDate("");
     if (!open || !requestId) {
       setRequest(null);
       setFollowUpNote('');
@@ -191,11 +197,32 @@ export default function SupplyRequestDetailDrawer({
     if (!printed) toast.error("Unable to open print preview.");
   }
 
+  async function updatePickupPlan(returnToPreparation = false) {
+    if (savingPickupPlan || (!pickupDate && !returnToPreparation)) return;
+    setSavingPickupPlan(true);
+    try {
+      const result = await api.post(`/restock-requests/${request.id}/reschedule`, {
+        expected_updated_at: request.updated_at,
+        ...(returnToPreparation ? { return_to_preparation: true } : { collection_date: pickupDate }),
+      });
+      setRequest(result.request);
+      setPickupDate("");
+      notifySupplyRequestsUpdated();
+      toast.success(result.request.status === "ready"
+        ? "Pickup rescheduled."
+        : returnToPreparation ? "Returned to preparation." : "Pickup rescheduled. The pack is back in preparation.");
+    } catch (err) {
+      toast.error(err.message || "Could not update the pickup plan.");
+    } finally {
+      setSavingPickupPlan(false);
+    }
+  }
+
   return (
     <>
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!savingPickupPlan) onClose?.(); }}
       title={request ? `Request #${request.id}` : "Request details"}
       description="Role-specific status, items, fulfilment and audit trail."
       size={dense ? "lg" : "md"}
@@ -217,7 +244,7 @@ export default function SupplyRequestDetailDrawer({
                 </p>
               </div>
               <span className={cx("rounded-full px-3 py-1 text-xs font-bold", supplyRequestStatusTone(request.status))}>
-                {supplyRequestStatusLabel(request.status, role)}
+                {supplyRequestStatusLabelForUser(request, role)}
               </span>
             </div>
 
@@ -245,6 +272,31 @@ export default function SupplyRequestDetailDrawer({
                   : "An operator marks this collected when the supply is dispatched."}
               </p>
             ) : null}
+            {status === "ready" && role === "operator" ? (
+              <details className="rounded-xl border border-slate-200 p-3">
+                <summary className="min-h-11 cursor-pointer text-sm font-semibold">Reschedule pickup</summary>
+                <div className="space-y-3">
+                  <label className="block text-sm font-semibold">
+                    New pickup date
+                    <select value={pickupDate} onChange={(event) => setPickupDate(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl border border-slate-200 px-3">
+                      <option value="">Select a date</option>
+                      {getValidCollectionDays(5).filter(({ iso }) => iso !== request.collection_date).slice(0, 4).map(({ iso, formatted }) => (
+                        <option key={iso} value={iso}>{formatted}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="text-xs text-slate-600">The request returns to preparation if the current pack cannot be collected on the new date.</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void updatePickupPlan()} disabled={!pickupDate || savingPickupPlan} className="min-h-11 rounded-xl bg-ocs-teal px-4 text-sm font-semibold text-white disabled:opacity-50">
+                      Save pickup date
+                    </button>
+                    <button type="button" onClick={() => void updatePickupPlan(true)} disabled={savingPickupPlan} className="min-h-11 rounded-xl border border-slate-200 px-4 text-sm font-semibold disabled:opacity-50">
+                      Return to preparation
+                    </button>
+                  </div>
+                </div>
+              </details>
+            ) : null}
 
             <DetailSection title="Requested items">
               <ul className="space-y-2">
@@ -262,7 +314,7 @@ export default function SupplyRequestDetailDrawer({
                       <p className="text-xs text-slate-500">
                         Original {original?.quantity ?? item.quantity} · Current {item.quantity}
                         {fulfilmentLine
-                          ? ` · Reserved ${fulfilmentLine.reserved_quantity ?? 0} · Picked ${fulfilmentLine.picked_quantity ?? 0} · ${status === 'completed' ? 'Collected' : 'Packed'} ${fulfilmentLine.fulfilled_quantity ?? 0}`
+                          ? ` · Reserved ${fulfilmentLine.reserved_quantity ?? 0} · Picked ${fulfilmentLine.picked_quantity ?? 0} · ${status === 'completed' ? 'Collected' : 'Packed'} ${supplyRequestPackedQuantity(request, fulfilmentLine)}`
                           : ""}
                         {Number(fulfilmentLine?.shortage_quantity || 0) > 0
                           ? ` · Shortage ${fulfilmentLine.shortage_quantity}${fulfilmentLine.shortage_reason ? ` (${fulfilmentLine.shortage_reason})` : ""}`
@@ -378,6 +430,11 @@ export default function SupplyRequestDetailDrawer({
                   {timeline.map((event) => (
                     <li key={event.id || `${event.label}-${event.at}`} className="text-sm text-slate-700">
                       <p className="font-semibold">{event.label}</p>
+                      {event.collection_date ? (
+                        <p className="text-xs text-slate-600">
+                          {formatSupplyRequestCollectionDay(event.previous_collection_date)} → {formatSupplyRequestCollectionDay(event.collection_date)}
+                        </p>
+                      ) : null}
                       <p className="text-xs text-slate-500">
                         {formatSupplyRequestTimestamp(event.at)}
                         {` · ${actorLabel(event.actor, { expected: true }) || LEGACY_STAFF}`}

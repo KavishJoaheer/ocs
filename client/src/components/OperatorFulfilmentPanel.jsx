@@ -95,18 +95,33 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
       }),
     [detail, lines],
   );
+  const packIsPartial = summary.some((line) => line.fulfilled_quantity < qty(line.requested_quantity));
+  const canMarkReady = summary.some((line) => line.fulfilled_quantity > 0)
+    && summary.every((line) => line.picked_quantity >= line.fulfilled_quantity)
+    && (!partialApproved || partialReason.trim().length >= 10)
+    && (!packIsPartial || partialApproved);
 
   async function save(extra = {}) {
     if (!request?.id) return;
     setSaving(true);
     try {
-      await api.patch(`/restock-requests/${request.id}/fulfilment`, withOverride({
+      const payload = await api.patch(`/restock-requests/${request.id}/fulfilment`, withOverride({
         lines,
         partial_approved: partialApproved,
         partial_reason: partialReason,
         ...extra,
       }));
-      toast.success("Fulfilment updated.");
+      if (extra.resolve_shortages) {
+        setDetail(payload.fulfilment);
+        setLines(payload.fulfilment.items.map((line) => ({
+          id: line.id,
+          picked_quantity: qty(line.picked_quantity),
+          fulfilled_quantity: qty(line.fulfilled_quantity),
+        })));
+        toast.success("Reservations refreshed. Check the batches and quantities before marking ready.");
+      } else {
+        toast.success("Fulfilment updated.");
+      }
       await onUpdated?.();
     } catch (error) {
       toast.error(error.message || "Could not update fulfilment.");
@@ -251,6 +266,9 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
               </div>
             </div>
           ) : null}
+          {!fulfilmentLocked ? (
+            <p className="text-sm text-slate-600">Enter the picked and packed quantities. Approve partial fulfilment if any packed quantity is below the requested amount.</p>
+          ) : null}
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200">
             <table className="min-w-full text-sm">
@@ -262,7 +280,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                   <th className="px-3 py-2 text-right" title={ATP_HELP_TEXT}>Available</th>
                   <th className="px-3 py-2 text-right">Shortage</th>
                   <th className="px-3 py-2 text-right">Picked</th>
-                  <th className="px-3 py-2 text-right">Fulfilled</th>
+                  <th className="px-3 py-2 text-right">Packed</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -310,7 +328,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                     <td className="px-3 py-2 text-right">
                       <input
                         type="number"
-                        aria-label={`Fulfilled quantity for ${line.item_name}`}
+                        aria-label={`Packed quantity for ${line.item_name}`}
                         min="0"
                         disabled={fulfilmentLocked}
                         className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
@@ -344,7 +362,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
               checked={partialApproved}
               onChange={(event) => setPartialApproved(event.target.checked)}
             />
-            <span>Approve partial fulfilment (required when a shortage remains)</span>
+            <span>Approve partial fulfilment</span>
           </label>
           {partialApproved ? (
             <textarea
@@ -363,7 +381,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
               onClick={() => save({ resolve_shortages: true })}
               className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
             >
-              Resolve shortages
+              Refresh reservations
             </button>
             <button
               type="button"
@@ -376,7 +394,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
             </button>
             <button
               type="button"
-              disabled={saving || overrideBlocked}
+              disabled={saving || overrideBlocked || !canMarkReady}
               onClick={markReady}
               className="inline-flex items-center gap-1 rounded-xl bg-[#2d8f98] px-3 py-2 text-xs font-bold text-white"
             >
