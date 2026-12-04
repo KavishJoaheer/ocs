@@ -1,5 +1,5 @@
 const { db } = require("../db");
-const { oralDrugCatalogueAdditions } = require("../config/ocsOralDrugsExtension");
+const { oralDrugCatalogueAdditions, withdrawnOralDrugNames } = require("../config/ocsOralDrugsExtension");
 const { recordOcsCatalogExclusion } = require("./ocsCatalogExclusions");
 
 const STOCK_CATALOGUE_RENAMES = [
@@ -327,27 +327,31 @@ function retireRemovedOcsCatalogItems() {
       WHERE LOWER(TRIM(i.item_name)) = LOWER(TRIM(?))
         AND i.archived_at IS NULL
     `;
-    const loadRows = db.prepare(`
-      ${rowSelect}
+    const catalogueLocations = `
         AND (
           (i.stock_scope = 'ocs' AND i.owner_doctor_id IS NULL)
           OR (i.stock_scope = 'doctor' AND i.owner_doctor_id IS NOT NULL)
-        )
+        )`;
+    const loadRows = db.prepare(`${rowSelect} ${catalogueLocations}`);
+    const loadOralStockRows = db.prepare(`
+      ${rowSelect} ${catalogueLocations}
+        AND i.item_kind = 'stock'
+        AND i.folder_id IN (SELECT id FROM inventory_folders WHERE name = 'Oral Drugs')
     `);
     const loadWarehouseRows = db.prepare(`
       ${rowSelect}
         AND i.stock_scope = 'ocs'
         AND i.owner_doctor_id IS NULL
     `);
-    function retireRows(itemName, rows) {
+    function retireRows(itemName, rows, { writeOffStock = true } = {}) {
       recordOcsCatalogExclusion(itemName);
       for (const row of rows) {
-        if (Number(row.reserved_quantity || 0) > 0) {
+        const writeOffQty = Math.max(Number(row.quantity || 0), Number(row.live_batch_quantity || 0));
+        if (Number(row.reserved_quantity || 0) > 0 || (!writeOffStock && writeOffQty > 0)) {
           blocked += 1;
           continue;
         }
         leaveRetiredItemOutOfOpenStocktakes(row);
-        const writeOffQty = Math.max(Number(row.quantity || 0), Number(row.live_batch_quantity || 0));
         if (writeOffQty > 0) {
           writeOffRetiredSkuRow(row, writeOffQty);
           writtenOff += 1;
@@ -364,6 +368,9 @@ function retireRemovedOcsCatalogItems() {
     for (const itemName of names) retireRows(itemName, loadRows.all(itemName));
     for (const itemName of RETIRED_OCS_WAREHOUSE_ONLY_SKUS) {
       retireRows(itemName, loadWarehouseRows.all(itemName));
+    }
+    for (const itemName of withdrawnOralDrugNames) {
+      retireRows(itemName, loadOralStockRows.all(itemName), { writeOffStock: false });
     }
     return { archived, blocked, written_off: writtenOff };
   })();

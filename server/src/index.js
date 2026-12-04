@@ -61,7 +61,7 @@ try {
   }
   if (categoryAlignment.blocked > 0) {
     console.warn(
-      `[inventory] ${categoryAlignment.blocked} retired catalogue row(s) still have active reservations and were left visible.`,
+      `[inventory] ${categoryAlignment.blocked} catalogue row(s) remain visible pending stock or reservation reconciliation.`,
     );
   }
   if (categoryAlignment.conflicts > 0) {

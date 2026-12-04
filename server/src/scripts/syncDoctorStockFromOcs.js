@@ -5,7 +5,7 @@
  */
 
 const { db, initializeDatabase } = require("../db");
-const { oralDrugCatalogueAdditions } = require("../config/ocsOralDrugsExtension");
+const { oralDrugCatalogueAdditions, withdrawnOralDrugNames } = require("../config/ocsOralDrugsExtension");
 const { renameDoctorBagCatalogue } = require("../lib/doctorBagCatalogueSync");
 const { STOCK_CATALOGUE_RENAMES } = require("../lib/inventoryCategoryAlignment");
 
@@ -15,6 +15,7 @@ const LEGACY_BAG_NAMES = [
   ["N/S 500ml", "IV N/S 500ml"],
 ];
 const ORAL_DRUG_ADDITION_KEYS = new Set(oralDrugCatalogueAdditions.map(({ name }) => name.toLowerCase()));
+const WITHDRAWN_ORAL_DRUG_KEYS = new Set(withdrawnOralDrugNames.map((name) => name.toLowerCase()));
 const CATALOGUE_ALIAS_GROUPS = [
   ...STOCK_CATALOGUE_RENAMES.map(({ from, to }) => [from, to]),
   ...oralDrugCatalogueAdditions.filter(({ aliases }) => aliases).map(({ name, aliases }) => [name, ...aliases]),
@@ -24,24 +25,32 @@ function getOcsMasterItems() {
   return db
     .prepare(`
       SELECT
-        item_name,
-        item_kind,
-        folder_id,
-        minimum_quantity,
-        unit,
-        cost_price,
-        selling_price,
-        catalogue_key,
-        is_cost_only,
-        attributes,
-        moa_notes
-      FROM inventory
-      WHERE stock_scope = 'ocs'
-        AND owner_doctor_id IS NULL
-        AND archived_at IS NULL
-      ORDER BY item_name ASC
+        i.item_name,
+        i.item_kind,
+        i.folder_id,
+        i.minimum_quantity,
+        i.unit,
+        i.cost_price,
+        i.selling_price,
+        i.catalogue_key,
+        i.is_cost_only,
+        i.attributes,
+        i.moa_notes,
+        f.name AS folder_name
+      FROM inventory i
+      LEFT JOIN inventory_folders f ON f.id = i.folder_id
+      WHERE i.stock_scope = 'ocs'
+        AND i.owner_doctor_id IS NULL
+        AND i.archived_at IS NULL
+      ORDER BY i.item_name ASC
     `)
     .all();
+}
+
+function isWithdrawnOralDrug(row) {
+  return row.folder_name === "Oral Drugs"
+    && row.item_kind === "stock"
+    && WITHDRAWN_ORAL_DRUG_KEYS.has(row.item_name.trim().toLowerCase());
 }
 
 function getActiveDoctors() {
@@ -213,11 +222,12 @@ function upsertDoctorItemFromOcs(doctorId, source, { insertOnly = false } = {}) 
 function pruneDoctorItemsNotInOcsCatalog(doctorId, ocsNameKeys) {
   const doctorItems = db
     .prepare(`
-      SELECT id, item_name
-      FROM inventory
-      WHERE stock_scope = 'doctor'
-        AND owner_doctor_id = ?
-        AND archived_at IS NULL
+      SELECT i.id, i.item_name, i.item_kind, f.name AS folder_name
+      FROM inventory i
+      LEFT JOIN inventory_folders f ON f.id = i.folder_id
+      WHERE i.stock_scope = 'doctor'
+        AND i.owner_doctor_id = ?
+        AND i.archived_at IS NULL
     `)
     .all(doctorId);
 
@@ -226,6 +236,10 @@ function pruneDoctorItemsNotInOcsCatalog(doctorId, ocsNameKeys) {
   doctorItems.forEach((row) => {
     const key = String(row.item_name || "").trim().toLowerCase();
     if (ocsNameKeys.has(key)) return;
+    if (isWithdrawnOralDrug(row)) {
+      blocked += 1;
+      return;
+    }
     const state = db.prepare(`
       SELECT i.item_name, i.quantity, i.owner_doctor_id,
         COALESCE((SELECT SUM(quantity_remaining) FROM inventory_batches WHERE item_id = i.id), 0) AS batch_quantity,
@@ -290,7 +304,7 @@ function syncDoctorStockFromOcsSync({ skipInit = false, pruneExtras = true, inse
     initializeDatabase();
   }
 
-  const ocsItems = getOcsMasterItems();
+  const ocsItems = getOcsMasterItems().filter((item) => !isWithdrawnOralDrug(item));
   if (!ocsItems.length) {
     return {
       doctors: 0,

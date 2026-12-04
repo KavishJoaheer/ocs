@@ -413,7 +413,7 @@ function ensureInfrastructure() {
     }
     if (aligned.blocked > 0) {
       console.warn(
-        `[inventory] ${aligned.blocked} retired catalogue row(s) still have active reservations and were left visible.`,
+        `[inventory] ${aligned.blocked} catalogue row(s) remain visible pending stock or reservation reconciliation.`,
       );
     }
     if (aligned.conflicts > 0) {
