@@ -93,7 +93,7 @@ jobs:
 
   e2e-smoke:
     name: Playwright inventory and smoke tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [server-tests, client-build, patient-portal-build, insurance-portal-build]
     steps:
       - uses: actions/checkout@v4
