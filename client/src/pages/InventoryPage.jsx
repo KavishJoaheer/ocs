@@ -4689,24 +4689,25 @@ function InventoryContent() {
         }
         actions={
           isDoctor ? (
-            emergencyRestockEnabled ? (
-            <button
-              type="button"
-              onClick={openDoctorFillBag}
-              className="inline-flex items-center gap-2 rounded-2xl bg-rose-700 px-4 py-3 text-sm font-semibold text-white transition hover:opacity-90"
-            >
-              <Truck className="size-4" />
-              Emergency stock transfer
-            </button>
-            ) : (
+            <div className="flex flex-wrap items-center gap-2">
               <Link
-                to="/supply-requests"
+                to="/supply-requests?compose=1"
                 className="inline-flex items-center gap-2 rounded-2xl bg-[#2d8f98] px-4 py-3 text-sm font-semibold text-white transition hover:opacity-90"
               >
                 <Truck className="size-4" />
-                Request supply
+                Request restock
               </Link>
-            )
+              {emergencyRestockEnabled ? (
+                <button
+                  type="button"
+                  onClick={openDoctorFillBag}
+                  className="inline-flex items-center gap-2 rounded-2xl bg-rose-700 px-4 py-3 text-sm font-semibold text-white transition hover:opacity-90"
+                >
+                  <Truck className="size-4" />
+                  Emergency stock transfer
+                </button>
+              ) : null}
+            </div>
           ) : (
             <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
               {canUseAdminInventory && logisticsTab === "stock" && (isAdmin || canAddCatalogueItem) ? (

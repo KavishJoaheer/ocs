@@ -1689,13 +1689,16 @@ function assertCanMarkReady(requestId) {
   return detail;
 }
 
-function applyPicking(requestId, { lines = [], partialApproved, partialReason = "" } = {}) {
+function applyPicking(requestId, { lines = [], partialApproved, partialReason = "", expectedUpdatedAt } = {}) {
   const fulfilment = activeFulfilment(requestId);
   if (!fulfilment) {
     throw HttpError(409, "No active fulfilment exists for this request.");
   }
   if (fulfilment.status === "packed") {
     throw HttpError(400, "Packed quantities are locked. Unlock is not permitted after ready.");
+  }
+  if (expectedUpdatedAt !== undefined && fulfilment.updated_at !== expectedUpdatedAt) {
+    throw HttpError(409, "Packing has changed. Reopen the request before saving your quantities.");
   }
   if (partialApproved === true && String(partialReason || "").trim().length < 10) {
     throw HttpError(400, "A reason of at least 10 characters is required for partial fulfilment.");
@@ -1748,16 +1751,14 @@ function applyPicking(requestId, { lines = [], partialApproved, partialReason = 
 
   db.prepare(`
     UPDATE restock_request_fulfillments
-    SET
-      status = 'picking',
-      updated_at = CURRENT_TIMESTAMP
+    SET status = 'picking', updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
     WHERE id = ?
   `).run(fulfilment.id);
 
   if (partialApproved === true || partialApproved === false) {
     db.prepare(`
       UPDATE restock_request_fulfillments
-      SET partial_approved = ?, partial_reason = ?, updated_at = CURRENT_TIMESTAMP
+      SET partial_approved = ?, partial_reason = ?
       WHERE id = ?
     `).run(partialApproved ? 1 : 0, String(partialReason || "").slice(0, 500), fulfilment.id);
     db.prepare(`

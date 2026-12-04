@@ -19,16 +19,13 @@ import Modal from "./Modal.jsx";
 import SupplyRequestDetailDrawer from "./SupplyRequestDetailDrawer.jsx";
 import SupplyRequestHistoryFilters, { EMPTY_HISTORY_FILTERS } from "./SupplyRequestHistoryFilters.jsx";
 import { useIsMobile } from "../hooks/useIsMobile.js";
-import { SUPPLY_QUEUE_IDS, WAREHOUSE_QUEUE_IDS } from "../lib/operatorQueues.js";
+import { displayOperatorQueue, SUPPLY_QUEUE_IDS, supplyRequestsToPrepare, WAREHOUSE_QUEUE_IDS } from "../lib/operatorQueues.js";
 import "./supply-requests/supplyWorkspace.css";
 
 const QUEUE_DEFS = [
-  { id: "changes", label: "Changes", key: "changes" },
+  { id: "to_prepare", label: "To prepare", key: "to_prepare" },
   { id: "reconciliation_required", label: "Needs review", key: "reconciliation_required" },
-  { id: "shortages", label: "Shortages", key: "shortages" },
-  { id: "new_requests", label: "New requests", key: "new_requests" },
-  { id: "pick_today", label: "Pick today", key: "pick_today" },
-  { id: "awaiting_collection", label: "Awaiting collection", key: "awaiting_collection" },
+  { id: "awaiting_collection", label: "Awaiting pickup", key: "awaiting_collection" },
   { id: "incoming_shipments", label: "Bulk deliveries", key: "incoming_shipments", kind: "shipments" },
   { id: "count_variances", label: "Stock count variances", key: "count_variances", kind: "variances" },
   { id: "needs_expiry", label: "Needs expiry", key: "needs_expiry", kind: "needs_expiry" },
@@ -36,26 +33,24 @@ const QUEUE_DEFS = [
 ];
 
 const QUEUE_PRIORITY = [
-  "changes",
-  "reconciliation_required",
-  "shortages",
-  "new_requests",
-  "pick_today",
+  "to_prepare",
   "awaiting_collection",
+  "reconciliation_required",
   "incoming_shipments",
   "count_variances",
   "needs_expiry",
 ];
+const SUPPLY_CORE_QUEUES = ["to_prepare", "awaiting_collection", "history"];
 
 function queuesForWorkspace(workspace) {
   if (workspace === "inventory") return QUEUE_DEFS.filter(queue => WAREHOUSE_QUEUE_IDS.includes(queue.id));
-  if (workspace === "supply") return QUEUE_DEFS.filter(queue => SUPPLY_QUEUE_IDS.includes(queue.id)).map(queue => queue.id === "pick_today" ? { ...queue, label: "Preparation" } : queue);
+  if (workspace === "supply") return QUEUE_DEFS.filter(queue => SUPPLY_QUEUE_IDS.includes(queue.id));
   return QUEUE_DEFS;
 }
 
 function highestPriorityNonEmpty(counts, workspace) {
   const allowed = workspace === "inventory" ? WAREHOUSE_QUEUE_IDS : workspace === "supply" ? SUPPLY_QUEUE_IDS : QUEUE_PRIORITY;
-  return QUEUE_PRIORITY.find(id => allowed.includes(id) && Number(counts[id] || 0) > 0) || (workspace === "inventory" ? "incoming_shipments" : "new_requests");
+  return QUEUE_PRIORITY.find(id => allowed.includes(id) && Number(counts[id] || 0) > 0) || (workspace === "inventory" ? "incoming_shipments" : "to_prepare");
 }
 
 function waitingLabel(value) {
@@ -78,16 +73,18 @@ export default function OperatorWorkQueuesPanel({
   const [queueSearch, setQueueSearch] = useState("");
   const [searchParams, setSearchParams] = useSearchParams();
   const queueDefs = queuesForWorkspace(workspace);
-  const requestedQueue = searchParams.get("queue");
+  const requestedQueue = displayOperatorQueue(searchParams.get("queue"));
   const urlQueue = queueDefs.some(queue => queue.id === requestedQueue) ? requestedQueue : null;
   const [queues, setQueues] = useState(null);
-  const [active, setActive] = useState(urlQueue || (workspace === "inventory" ? "incoming_shipments" : "new_requests"));
+  const [active, setActive] = useState(urlQueue || (workspace === "inventory" ? "incoming_shipments" : "to_prepare"));
   const queueTouchedRef = useRef(Boolean(urlQueue));
   const [loading, setLoading] = useState(false);
   const [fulfilmentRequest, setFulfilmentRequest] = useState(null);
   const [amendmentRequest, setAmendmentRequest] = useState(null);
-  const [detailRequestId, setDetailRequestId] = useState(null);
+  const [detailTarget, setDetailTarget] = useState(null);
+  const [acceptingId, setAcceptingId] = useState(null);
   const [collectTarget, setCollectTarget] = useState(null);
+  const [collecting, setCollecting] = useState(false);
   const [history, setHistory] = useState({ requests: [], total: 0, doctor_counts: [], item_counts: [] });
   const [historyOffset, setHistoryOffset] = useState(0);
   const [historyFilters, setHistoryFilters] = useState({ ...EMPTY_HISTORY_FILTERS });
@@ -102,7 +99,11 @@ export default function OperatorWorkQueuesPanel({
       const payload = await api.get("/restock-requests/queues");
       setQueues(payload);
       if (!queueTouchedRef.current) {
-        setActive(highestPriorityNonEmpty({ ...payload?.counts, needs_expiry: needsExpiryCount }, workspace));
+        setActive(highestPriorityNonEmpty({
+          ...payload?.counts,
+          to_prepare: supplyRequestsToPrepare(payload).length,
+          needs_expiry: needsExpiryCount,
+        }, workspace));
         queueTouchedRef.current = true;
       }
       if (active === "history") {
@@ -179,51 +180,62 @@ export default function OperatorWorkQueuesPanel({
     };
   }, []);
 
+  const toPrepare = useMemo(() => supplyRequestsToPrepare(queues), [queues]);
   const counts = {
     ...(queues?.counts || {}),
+    to_prepare: toPrepare.length,
     needs_expiry: Number(needsExpiryCount || 0),
   };
   const waitingTotal = workspace === "inventory"
     ? WAREHOUSE_QUEUE_IDS.reduce((total, id) => total + Number(counts[id] || 0), 0)
     : Number(counts.unique_requests ?? 0);
-  const queueEntries = workspace === "supply"
-    ? SUPPLY_QUEUE_IDS.filter(id => id !== "history").reduce((total, id) => total + Number(counts[id] || 0), 0)
-    : Number(counts.queue_entries ?? 0);
   const rows = useMemo(() => {
     if (active === "history") return history.requests;
+    if (active === "to_prepare") return toPrepare;
     if (active === "needs_expiry") return Array.isArray(needsExpiryItems) ? needsExpiryItems : [];
     if (!queues) return [];
     return queues[active] || [];
-  }, [queues, active, history.requests, needsExpiryItems]);
+  }, [queues, active, history.requests, needsExpiryItems, toPrepare]);
   const searchQueue = desktopWorkspace && queueDefs.find(queue => queue.id === active)?.kind == null;
   const visibleRows = searchQueue && queueSearch.trim() ? rows.filter(row => {
     const needle = queueSearch.trim().replace(/^#/, "").toLowerCase();
     if (/^#?\d+$/.test(queueSearch.trim())) return Number(row.id) === Number(needle);
     return String(row.id).includes(needle) || String(row.doctor_name || "").toLowerCase().includes(needle) || String(row.item_search_text || "").toLowerCase().includes(needle);
   }) : rows;
-  const coreQueues = workspace === "inventory" ? WAREHOUSE_QUEUE_IDS : ["new_requests", "pick_today", "awaiting_collection", "history"];
-  const displayedQueues = desktopWorkspace
-    ? [...coreQueues.map(id => queueDefs.find(queue => queue.id === id)), ...queueDefs.filter(queue => !coreQueues.includes(queue.id) && (Number(counts[queue.key] || 0) > 0 || active === queue.id))]
-    : queueDefs.filter(queue => queue.kind === "history" || Number(counts[queue.key] || 0) > 0 || active === queue.id);
+  const coreQueues = workspace === "inventory" ? WAREHOUSE_QUEUE_IDS : SUPPLY_CORE_QUEUES;
+  const displayedQueues = [
+    ...coreQueues.map(id => queueDefs.find(queue => queue.id === id)),
+    ...queueDefs.filter(queue => !coreQueues.includes(queue.id) && (Number(counts[queue.key] || 0) > 0 || active === queue.id)),
+  ];
 
   async function markCollected(request) {
+    if (collecting) return;
+    setCollecting(true);
     try {
       await api.patch(`/restock-requests/${request.id}`, { status: "completed" });
       toast.success("Supply collected. The request is now in History.");
       setCollectTarget(null);
       notifySupplyRequestsUpdated();
     } catch (error) {
-      toast.error(error.message || "Could not mark this supply collected.");
+      toast.error(error.message || "Could not confirm handover.");
+    } finally {
+      setCollecting(false);
     }
   }
 
   async function accept(request) {
+    if (acceptingId !== null) return;
+    setAcceptingId(request.id);
     try {
-      await api.patch(`/restock-requests/${request.id}`, { status: "accepted" });
-      toast.success("Request accepted and reserved.");
+      const { request: accepted } = await api.patch(`/restock-requests/${request.id}`, { status: "accepted" });
+      setDetailTarget(null);
+      if (accepted.pending_amendment) setAmendmentRequest(accepted);
+      else setFulfilmentRequest(accepted);
       notifySupplyRequestsUpdated();
     } catch (error) {
       toast.error(error.message || "Could not accept this request.");
+    } finally {
+      setAcceptingId(null);
     }
   }
 
@@ -246,7 +258,7 @@ export default function OperatorWorkQueuesPanel({
   }
 
   async function openQueueAction(row) {
-    if (active === "changes") {
+    if (row.pending_amendment) {
       try {
         const payload = await api.get(`/restock-requests/${row.id}`);
         const request = payload.request || payload;
@@ -272,9 +284,6 @@ export default function OperatorWorkQueuesPanel({
         actions={
           <span className="inline-flex min-h-11 items-center gap-1.5 rounded-2xl bg-[#2d8f98]/10 px-3 py-1.5 text-xs font-bold text-[#2d8f98]">
             {waitingTotal} waiting
-            {workspace === "all" && queueEntries > waitingTotal ? (
-              <span className="font-semibold text-[#2d8f98]/80">· {queueEntries} queue entries</span>
-            ) : null}
           </span>
         }
       >
@@ -467,7 +476,7 @@ export default function OperatorWorkQueuesPanel({
                 <button
                   type="button"
                   aria-label={`Open request ${row.id} details`}
-                  onClick={() => setDetailRequestId(row.id)}
+                  onClick={() => setDetailTarget(row)}
                   className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700"
                 >
                   View details
@@ -525,9 +534,11 @@ export default function OperatorWorkQueuesPanel({
                         Shortage
                       </span>
                     ) : null}
-                    {!desktopWorkspace ? <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase text-slate-600">
-                      {row.next_action}
-                    </span> : null}
+                    {row.pending_amendment ? (
+                      <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                        Change requested
+                      </span>
+                    ) : null}
                     {row.reconciliation_required || row.linkage_required ? (
                       <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800">
                         Needs review
@@ -550,7 +561,7 @@ export default function OperatorWorkQueuesPanel({
                         <button
                           type="button"
                           aria-label={`Open request ${row.id} details`}
-                          onClick={() => setDetailRequestId(row.id)}
+                          onClick={() => setDetailTarget(row)}
                           className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700"
                         >
                           View details
@@ -567,24 +578,34 @@ export default function OperatorWorkQueuesPanel({
                         {row.status === "pending" && user?.role === "operator" ? (
                           <button
                             type="button"
+                            disabled={acceptingId !== null}
                             onClick={() => accept(row)}
-                            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#2d8f98] px-3 text-xs font-bold text-white"
+                            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#2d8f98] px-3 text-xs font-bold text-white disabled:opacity-50"
                           >
-                            Accept & reserve
+                            {acceptingId === row.id ? "Accepting…" : "Accept & prepare"}
                           </button>
                         ) : row.status === "pending" && user?.role === "admin" ? (
                           <p className="max-w-[12rem] text-right text-[11px] text-slate-500">
                             An operator must accept and reserve this request.
                           </p>
                         ) : collectAction ? (
-                          <button
-                            type="button"
-                            onClick={() => setCollectTarget(row)}
-                            className="inline-flex min-h-11 items-center justify-center gap-1 rounded-xl bg-[#2d8f98] px-3 text-xs font-bold text-white"
-                          >
-                            <Truck className="size-3.5" />
-                            Mark collected
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setDetailTarget({ ...row, showPickupPlan: true })}
+                              className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700"
+                            >
+                              Reschedule pickup
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCollectTarget(row)}
+                              className="inline-flex min-h-11 items-center justify-center gap-1 rounded-xl bg-[#2d8f98] px-3 text-xs font-bold text-white"
+                            >
+                              <Truck className="size-3.5" />
+                              Confirm handover
+                            </button>
+                          </>
                         ) : fulfilAction ? (
                           <button
                             type="button"
@@ -592,7 +613,7 @@ export default function OperatorWorkQueuesPanel({
                             className="inline-flex min-h-11 items-center justify-center gap-1 rounded-xl bg-[#2d8f98] px-3 text-xs font-bold text-white"
                           >
                             {row.status === "ready" ? <Truck className="size-3.5" /> : <TimerReset className="size-3.5" />}
-                            {active === "changes" ? "Review changes" : fulfilAction.label}
+                            {fulfilAction.label}
                           </button>
                         ) : null}
                       </>
@@ -618,14 +639,16 @@ export default function OperatorWorkQueuesPanel({
       />
       <Modal
         open={Boolean(collectTarget)}
-        onClose={() => setCollectTarget(null)}
-        title="Mark supply collected"
-        description="This records that the supply was dispatched, moves the stock into the doctor's bag, and archives the request."
+        onClose={() => { if (!collecting) setCollectTarget(null); }}
+        title="Confirm supply handover"
+        description="Confirm once you have handed over the supplies. This moves the packed quantities into the doctor's bag and creates a receipt."
         size="sm"
       >
+        <p className="mb-4 text-sm font-semibold text-slate-800">Request #{collectTarget?.id} · Dr. {collectTarget?.doctor_name}</p>
         <div className="flex justify-end gap-2">
           <button
             type="button"
+            disabled={collecting}
             onClick={() => setCollectTarget(null)}
             className="rounded-2xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600"
           >
@@ -633,24 +656,32 @@ export default function OperatorWorkQueuesPanel({
           </button>
           <button
             type="button"
+            disabled={collecting}
             onClick={() => collectTarget && markCollected(collectTarget)}
             className="rounded-2xl bg-[#2d8f98] px-4 py-2.5 text-sm font-semibold text-white"
           >
-            Mark collected
+            {collecting ? "Confirming…" : "Confirm handover"}
           </button>
         </div>
       </Modal>
       <SupplyRequestDetailDrawer
-        open={Boolean(detailRequestId)}
-        requestId={detailRequestId}
+        open={Boolean(detailTarget)}
+        requestId={detailTarget?.id}
         role={user?.role === "admin" ? "admin" : "operator"}
-        onClose={() => setDetailRequestId(null)}
+        busy={acceptingId !== null}
+        showPickupPlan={Boolean(detailTarget?.showPickupPlan)}
+        onClose={() => setDetailTarget(null)}
+        onAccept={accept}
+        onReviewAmendment={(request) => {
+          setDetailTarget(null);
+          setAmendmentRequest(request);
+        }}
         onFulfil={(request) => {
-          setDetailRequestId(null);
+          setDetailTarget(null);
           setFulfilmentRequest(request);
         }}
         onCollect={(request) => {
-          setDetailRequestId(null);
+          setDetailTarget(null);
           setCollectTarget(request);
         }}
       />

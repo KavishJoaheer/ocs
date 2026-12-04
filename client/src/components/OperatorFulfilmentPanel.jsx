@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, PackageSearch } from "lucide-react";
+import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import toast from "react-hot-toast";
 import Modal from "./Modal.jsx";
 import { api } from "../lib/api.js";
@@ -16,12 +16,20 @@ function qty(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function packingLines(fulfilment) {
+  return (fulfilment.items || []).map((line) => ({
+    id: line.id,
+    picked_quantity: qty(line.picked_quantity),
+    fulfilled_quantity: qty(line.fulfilled_quantity),
+  }));
+}
+
 export default function OperatorFulfilmentPanel({ request, open, onClose, onUpdated, emergencyOverride = false }) {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const [detail, setDetail] = useState(null);
   const [lines, setLines] = useState([]);
-  const [partialApproved, setPartialApproved] = useState(false);
+  const [showPicked, setShowPicked] = useState(false);
   const [partialReason, setPartialReason] = useState("");
   const [saving, setSaving] = useState(false);
   const [overrideReason, setOverrideReason] = useState(request?.__overrideReason || "");
@@ -44,14 +52,9 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
         if (cancelled) return;
         const fulfilment = payload.fulfilment || payload.request?.fulfilment;
         setDetail(fulfilment);
-        setLines(
-          (fulfilment?.items || []).map((line) => ({
-            id: line.id,
-            picked_quantity: qty(line.picked_quantity),
-            fulfilled_quantity: qty(line.fulfilled_quantity),
-          })),
-        );
-        setPartialApproved(Boolean(fulfilment?.partial_approved));
+        const nextLines = packingLines(fulfilment || {});
+        setLines(nextLines);
+        setShowPicked(nextLines.some((line) => line.picked_quantity !== line.fulfilled_quantity));
         setPartialReason(fulfilment?.partial_reason || "");
       })
       .catch((error) => { if (!cancelled) setLoadError(error.message || "Could not load fulfilment."); })
@@ -96,32 +99,49 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
     [detail, lines],
   );
   const packIsPartial = summary.some((line) => line.fulfilled_quantity < qty(line.requested_quantity));
-  const canMarkReady = summary.some((line) => line.fulfilled_quantity > 0)
-    && summary.every((line) => line.picked_quantity >= line.fulfilled_quantity)
-    && (!partialApproved || partialReason.trim().length >= 10)
-    && (!packIsPartial || partialApproved);
+  const hasPackedItems = summary.some((line) => line.fulfilled_quantity > 0);
+  const validQuantities = summary.every((line) =>
+    Number.isInteger(line.fulfilled_quantity) && line.fulfilled_quantity >= 0
+    && Number.isInteger(line.picked_quantity) && line.picked_quantity >= line.fulfilled_quantity
+    && line.picked_quantity <= qty(line.reserved_quantity)
+    && line.fulfilled_quantity <= qty(line.requested_quantity));
+  const canMarkReady = hasPackedItems && validQuantities && (!packIsPartial || partialReason.trim().length >= 10);
 
-  async function save(extra = {}) {
+  function packReservedItems() {
+    setLines(summary.map((line) => ({
+      id: line.id,
+      picked_quantity: qty(line.reserved_quantity),
+      fulfilled_quantity: qty(line.reserved_quantity),
+    })));
+  }
+
+  function updatePackedQuantity(id, value) {
+    const packed = qty(value);
+    setLines((current) => current.map((line) => {
+      if (line.id !== id) return line;
+      const separatelyPicked = line.picked_quantity > line.fulfilled_quantity ? line.picked_quantity : 0;
+      return {
+        ...line,
+        fulfilled_quantity: packed,
+        picked_quantity: showPicked ? line.picked_quantity : Math.max(separatelyPicked, packed),
+      };
+    }));
+  }
+
+  async function save({ refresh = false } = {}) {
     if (!request?.id) return;
     setSaving(true);
     try {
-      const payload = await api.patch(`/restock-requests/${request.id}/fulfilment`, withOverride({
+      const changes = refresh ? { resolve_shortages: true } : {
         lines,
-        partial_approved: partialApproved,
-        partial_reason: partialReason,
-        ...extra,
-      }));
-      if (extra.resolve_shortages) {
-        setDetail(payload.fulfilment);
-        setLines(payload.fulfilment.items.map((line) => ({
-          id: line.id,
-          picked_quantity: qty(line.picked_quantity),
-          fulfilled_quantity: qty(line.fulfilled_quantity),
-        })));
-        toast.success("Reservations refreshed. Check the batches and quantities before marking ready.");
-      } else {
-        toast.success("Fulfilment updated.");
-      }
+        expected_updated_at: detail.fulfilment.updated_at,
+        partial_approved: false,
+        partial_reason: packIsPartial ? partialReason.trim() : "",
+      };
+      const payload = await api.patch(`/restock-requests/${request.id}/fulfilment`, withOverride(changes));
+      setDetail(payload.fulfilment);
+      setLines(packingLines(payload.fulfilment));
+      toast.success(refresh ? "Reservations refreshed. Check the batches again before marking ready." : "Packing draft saved.");
       await onUpdated?.();
     } catch (error) {
       toast.error(error.message || "Could not update fulfilment.");
@@ -134,12 +154,15 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
     if (!request?.id) return;
     setSaving(true);
     try {
-      await api.patch(`/restock-requests/${request.id}/fulfilment`, withOverride({
-        lines,
-        partial_approved: partialApproved,
-        partial_reason: partialReason,
+      await api.patch(`/restock-requests/${request.id}`, withOverride({
+        status: "ready",
+        packing: {
+          lines,
+          expected_updated_at: detail.fulfilment.updated_at,
+          partial_approved: packIsPartial,
+          partial_reason: packIsPartial ? partialReason.trim() : "",
+        },
       }));
-      await api.patch(`/restock-requests/${request.id}`, withOverride({ status: "ready" }));
       toast.success("Supply marked ready.");
       await onUpdated?.();
       onClose?.();
@@ -180,14 +203,9 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
       const fulfilment = payload.fulfilment || payload.request?.fulfilment;
       if (fulfilment) {
         setDetail(fulfilment);
-        setLines(
-          (fulfilment.items || []).map((line) => ({
-            id: line.id,
-            picked_quantity: qty(line.picked_quantity),
-            fulfilled_quantity: qty(line.fulfilled_quantity),
-          })),
-        );
-        setPartialApproved(Boolean(fulfilment.partial_approved));
+        const nextLines = packingLines(fulfilment);
+        setLines(nextLines);
+        setShowPicked(nextLines.some((line) => line.picked_quantity !== line.fulfilled_quantity));
         setPartialReason(fulfilment.partial_reason || "");
       }
       setPreviewOpen(false);
@@ -209,7 +227,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
     <>
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose?.(); }}
       title={`Fulfil request #${request?.id || ""}`}
       description={
         request
@@ -254,7 +272,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
         <div className="space-y-4">
           {fulfilmentLocked ? (
             <p className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
-              Fulfilment quantities and batch allocations are locked. Mark the supply collected when it is dispatched.
+              The pack is ready. Confirm handover once you have handed over the supplies.
             </p>
           ) : null}
           {hasShortage ? (
@@ -267,7 +285,17 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
             </div>
           ) : null}
           {!fulfilmentLocked ? (
-            <p className="text-sm text-slate-600">Enter the picked and packed quantities. Approve partial fulfilment if any packed quantity is below the requested amount.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-slate-600">Check the batches and enter the quantities you packed.</p>
+              <button
+                type="button"
+                disabled={saving || !summary.some((line) => qty(line.reserved_quantity) > 0)}
+                onClick={packReservedItems}
+                className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50"
+              >
+                Pack all reserved items
+              </button>
+            </div>
           ) : null}
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200">
@@ -279,7 +307,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                   <th className="px-3 py-2 text-right">Reserved</th>
                   <th className="px-3 py-2 text-right" title={ATP_HELP_TEXT}>Available</th>
                   <th className="px-3 py-2 text-right">Shortage</th>
-                  <th className="px-3 py-2 text-right">Picked</th>
+                  {showPicked ? <th className="px-3 py-2 text-right">Picked</th> : null}
                   <th className="px-3 py-2 text-right">Packed</th>
                 </tr>
               </thead>
@@ -291,9 +319,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                       <div className="text-[11px] text-slate-400">
                         {(line.allocations || [])
                           .map((batch) =>
-                            batch.is_non_expiring
-                              ? `B${batch.batch_id} non-expiring ×${batch.quantity}`
-                              : `B${batch.batch_id} ${batch.is_non_expiring ? "Non-expiring" : batch.expiry_date ? (batch.expired ? "Expired" : batch.expiry_date) : "Expiry missing"} ×${batch.quantity}`,
+                            `B${batch.batch_id} ${batch.is_non_expiring ? "non-expiring" : batch.expiry_date || "expiry missing"} ×${batch.quantity}`,
                           )
                           .join(" · ") || "No batches"}
                       </div>
@@ -302,12 +328,12 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                     <td className="px-3 py-2 text-right tabular-nums">{qty(line.reserved_quantity)}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{qty(line.available_to_promise)}</td>
                     <td className={`px-3 py-2 text-right tabular-nums ${qty(line.shortage_quantity) > 0 ? "text-rose-700" : "text-slate-600"}`}>{qty(line.shortage_quantity)}</td>
-                    <td className="px-3 py-2 text-right">
+                    {showPicked ? <td className="px-3 py-2 text-right">
                       <input
                         type="number"
                         aria-label={`Picked quantity for ${line.item_name}`}
                         min="0"
-                        disabled={fulfilmentLocked}
+                        disabled={fulfilmentLocked || saving}
                         className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
                         value={qty(line.picked_quantity)}
                         onChange={(event) =>
@@ -324,28 +350,17 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                           )
                         }
                       />
-                    </td>
+                    </td> : null}
                     <td className="px-3 py-2 text-right">
                       <input
                         type="number"
                         aria-label={`Packed quantity for ${line.item_name}`}
                         min="0"
-                        disabled={fulfilmentLocked}
+                        disabled={fulfilmentLocked || saving}
+                        max={line.reserved_quantity}
                         className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
                         value={qty(line.fulfilled_quantity)}
-                        onChange={(event) =>
-                          setLines((current) =>
-                            current.map((row) =>
-                              Number(row.id) === Number(line.id)
-                                ? {
-                                    ...row,
-                                    fulfilled_quantity:
-                                      event.target.value === "" ? 0 : Number(event.target.value),
-                                  }
-                                : row,
-                            ),
-                          )
-                        }
+                        onChange={(event) => updatePackedQuantity(line.id, event.target.value)}
                       />
                     </td>
                   </tr>
@@ -356,41 +371,48 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
 
           {fulfilmentLocked ? null : (
             <>
-          <label className="flex items-start gap-2 text-sm text-slate-700">
-            <input
-              type="checkbox"
-              checked={partialApproved}
-              onChange={(event) => setPartialApproved(event.target.checked)}
-            />
-            <span>Approve partial fulfilment</span>
-          </label>
-          {partialApproved ? (
-            <textarea
-              value={partialReason}
-              onChange={(event) => setPartialReason(event.target.value)}
-              placeholder="Reason for partial fulfilment (at least 10 characters)"
-              className="w-full rounded-2xl border border-slate-200 px-3 py-2 text-sm"
-              rows={2}
-            />
+          {!validQuantities ? (
+            <p className="text-sm text-rose-700" role="alert">Use whole quantities within the reservation. Every packed unit must also be picked.</p>
+          ) : null}
+          {packIsPartial && hasPackedItems ? (
+            <label className="block text-sm font-semibold text-slate-700">
+              Reason for partial fulfilment
+              <textarea
+                value={partialReason}
+                onChange={(event) => setPartialReason(event.target.value)}
+                disabled={saving}
+                placeholder="Enter at least 10 characters"
+                className="mt-1 block w-full rounded-2xl border border-slate-200 px-3 py-2 text-sm font-normal"
+                rows={2}
+              />
+            </label>
           ) : null}
 
           <div className="flex flex-wrap justify-end gap-2">
             <button
               type="button"
+              aria-pressed={showPicked}
+              disabled={saving}
+              onClick={() => setShowPicked(!showPicked)}
+              className="min-h-11 rounded-xl px-3 text-xs font-semibold text-slate-700"
+            >
+              {showPicked ? "Hide picked quantities" : "Adjust picked quantities"}
+            </button>
+            <button
+              type="button"
               disabled={saving || overrideBlocked}
-              onClick={() => save({ resolve_shortages: true })}
+              onClick={() => save({ refresh: true })}
               className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
             >
               Refresh reservations
             </button>
             <button
               type="button"
-              disabled={saving || overrideBlocked}
+              disabled={saving || overrideBlocked || !validQuantities}
               onClick={() => save()}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
             >
-              <PackageSearch className="size-3.5" />
-              Save pick
+              Save packing draft
             </button>
             <button
               type="button"
@@ -399,7 +421,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
               className="inline-flex items-center gap-1 rounded-xl bg-[#2d8f98] px-3 py-2 text-xs font-bold text-white"
             >
               <CheckCircle2 className="size-3.5" />
-              Mark supply ready
+              {packIsPartial && hasPackedItems ? "Approve partial & mark ready" : "Mark supply ready"}
             </button>
           </div>
             </>

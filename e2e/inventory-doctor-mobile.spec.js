@@ -55,7 +55,7 @@ for (const width of [320,360,390,430]) {
     await page.getByRole("button", { name: "Services", exact: true }).click();
     await expect(page.getByText("Service prices for reference. Services do not use bag stock.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Use", exact: true })).toHaveCount(0); await expect(page.getByRole("button", { name: "Request", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Request supply" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Request restock" })).toHaveCount(0);
     await expect(page.getByRole("navigation", { name: "Stock alerts" })).toHaveCount(0);
     await expect(page.locator(".doctor-inventory-card").first()).toContainText(/Selling price:|Price not set/);
     await page.screenshot({ path: `/tmp/ocs-doctor-inventory-mobile-services-${width}.png` });

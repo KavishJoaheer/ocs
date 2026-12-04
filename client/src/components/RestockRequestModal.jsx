@@ -200,6 +200,10 @@ export default function RestockRequestModal({
       toast.error("Pick a target collection day.");
       return;
     }
+    if (items.some(({ quantity }) => !Number.isInteger(Number(quantity)) || Number(quantity) < 1 || Number(quantity) > 999)) {
+      toast.error("Enter a whole quantity from 1 to 999 for each item.");
+      return;
+    }
     onSubmit({
       collection_date: collectionDate,
       note: note.trim(),
@@ -325,9 +329,20 @@ export default function RestockRequestModal({
                   >
                     <Minus className="size-4" />
                   </button>
-                  <span className="min-w-8 text-center text-base font-bold tabular-nums text-slate-900">
-                    {row.quantity}
-                  </span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    aria-label={`Quantity for ${row.item_name}`}
+                    min={1}
+                    max={999}
+                    value={row.quantity}
+                    onChange={(event) => {
+                      const quantity = event.target.value;
+                      setItems((current) => current.map((item, index) =>
+                        index === idx ? { ...item, quantity } : item));
+                    }}
+                    className="h-11 w-14 rounded-xl border border-slate-200 bg-white text-center text-base font-semibold tabular-nums text-slate-900"
+                  />
                   <button
                     type="button"
                     aria-label={`Increase ${row.item_name}`}

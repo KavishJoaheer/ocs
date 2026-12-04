@@ -1761,6 +1761,10 @@ router.patch("/:id", (req, res) => {
   }
 
   const timestamp = nowSql();
+  const packing = nextStatus === "ready" ? req.body?.packing : undefined;
+  if (packing !== undefined && (!Array.isArray(packing?.lines) || !packing.lines.length || !packing.expected_updated_at)) {
+    return res.status(400).json({ error: "Packing quantities and the current packing version are required." });
+  }
 
   try {
     db.transaction(() => {
@@ -1787,6 +1791,15 @@ router.patch("/:id", (req, res) => {
         throw Object.assign(new Error("Review the pending change request before marking the supply ready."), {
           status: 400,
         });
+      }
+      if (packing !== undefined) {
+        const detail = applyPicking(requestId, {
+          lines: packing.lines,
+          partialApproved: packing.partial_approved === true,
+          partialReason: packing.partial_reason,
+          expectedUpdatedAt: packing.expected_updated_at,
+        });
+        recordPickingUpdate(locked, detail, packing, actor, operationalOverride);
       }
       if (nextStatus === "ready") {
         assertCanMarkReady(requestId);
@@ -1899,7 +1912,7 @@ router.patch("/:id", (req, res) => {
           },
         });
       }
-    })();
+    }).immediate();
   } catch (error) {
     if (error.status) {
       return res.status(error.status).json({
@@ -2078,6 +2091,22 @@ router.post("/:id/reschedule", (req, res) => {
   return res.json({ request, repack_reason: reason });
 });
 
+function recordPickingUpdate(request, fulfilment, payload, actor, override) {
+  recordEvent({
+    requestId: request.id,
+    eventType: payload.partial_approved ? EVENT_TYPES.partialApproved : EVENT_TYPES.pickingUpdated,
+    previousStatus: request.status,
+    newStatus: request.status,
+    actor,
+    reason: payload.partial_reason || payload.allocation_reason || override.reason || null,
+    metadata: {
+      fulfilment,
+      operational_override: Boolean(override.override),
+      override_reason: override.reason || "",
+    },
+  });
+}
+
 router.patch("/:id/fulfilment", (req, res) => {
   const role = req.auth?.role;
   if (role !== "operator" && role !== "admin") {
@@ -2134,24 +2163,13 @@ router.patch("/:id/fulfilment", (req, res) => {
             ? Boolean(req.body.partialApproved)
             : undefined,
         partialReason: req.body?.partial_reason || req.body?.partialReason || "",
+        expectedUpdatedAt: req.body?.expected_updated_at,
       });
       if (req.body?.lock) {
         lockPackedFulfilment(requestId, req.auth.id);
         next = fulfilmentDetail(requestId);
       }
-      recordEvent({
-        requestId,
-        eventType: req.body?.partial_approved ? EVENT_TYPES.partialApproved : EVENT_TYPES.pickingUpdated,
-        previousStatus: existing.status,
-        newStatus: existing.status,
-        actor,
-        reason: req.body?.partial_reason || req.body?.allocation_reason || fulfilmentOverride.reason || null,
-        metadata: {
-          fulfilment: next,
-          operational_override: Boolean(fulfilmentOverride.override),
-          override_reason: fulfilmentOverride.reason || "",
-        },
-      });
+      recordPickingUpdate(existing, next, req.body || {}, actor, fulfilmentOverride);
       return next;
     }).immediate();
     const updated = getRequestById(requestId);

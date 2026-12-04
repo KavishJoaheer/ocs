@@ -37,7 +37,7 @@ export default function MobileDoctorInventory({
         <nav aria-label="Inventory location" className="flex min-w-0 flex-1 gap-1 rounded-full bg-white/70 p-1">
           {[["my", "My bag"], ["ocs", "OCS depot"]].map(([id, label]) => <button key={id} type="button" aria-pressed={doctorContext === id} onClick={() => onDoctorContextChange(id)} className={`min-h-11 min-w-0 flex-1 rounded-full px-2 ${doctorContext === id ? "bg-[#137b80] text-white" : "text-[#376168]"}`}>{label}</button>)}
         </nav>
-        {!services ? <Link to="/supply-requests" aria-label="Request supply" className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full bg-[#137b80] px-3 font-semibold text-white"><Truck className="size-4" aria-hidden="true" />Request</Link> : null}
+        {!services ? <Link to="/supply-requests?compose=1" aria-label="Request restock" className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full bg-[#137b80] px-3 font-semibold text-white"><Truck className="size-4" aria-hidden="true" />Restock</Link> : null}
       </div>
     </header>
 

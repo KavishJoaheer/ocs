@@ -67,6 +67,7 @@ export default function SupplyRequestDetailDrawer({
   requestId,
   role = "operator",
   busy = false,
+  showPickupPlan = false,
   onClose,
   onAccept,
   onFulfil,
@@ -268,12 +269,12 @@ export default function SupplyRequestDetailDrawer({
             {status === "ready" && !request.reconciliation_required && !request.linkage_required ? (
               <p className="rounded-2xl border border-emerald-100 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
                 {role === "operator"
-                  ? "Mark this collected when you dispatch the supply. Stock then moves into the doctor's bag."
+                  ? "Confirm handover once you have handed over the supplies. Stock then moves into the doctor's bag."
                   : "An operator marks this collected when the supply is dispatched."}
               </p>
             ) : null}
             {status === "ready" && role === "operator" ? (
-              <details className="rounded-xl border border-slate-200 p-3">
+              <details open={showPickupPlan || undefined} className="rounded-xl border border-slate-200 p-3">
                 <summary className="min-h-11 cursor-pointer text-sm font-semibold">Reschedule pickup</summary>
                 <div className="space-y-3">
                   <label className="block text-sm font-semibold">

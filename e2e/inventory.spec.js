@@ -211,11 +211,11 @@ test.describe("Inventory workflow", () => {
     await expect(page.getByRole("heading", { name: "Supply requests" })).toBeVisible({
       timeout: 25_000,
     });
-    await expect(page.getByRole("button", { name: "Mark collected" }).first()).toBeVisible({ timeout: 25_000 });
-    await page.getByRole("button", { name: "Mark collected" }).first().click();
-    await expect(page.getByRole("heading", { name: "Mark supply collected" })).toBeVisible();
-    await page.getByRole("button", { name: "Mark collected" }).last().click();
-    await expect(page.getByRole("heading", { name: "Mark supply collected" })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Confirm handover" }).first()).toBeVisible({ timeout: 25_000 });
+    await page.getByRole("button", { name: "Confirm handover" }).first().click();
+    await expect(page.getByRole("heading", { name: "Confirm supply handover" })).toBeVisible();
+    await page.getByRole("button", { name: "Confirm handover" }).last().click();
+    await expect(page.getByRole("heading", { name: "Confirm supply handover" })).toBeHidden();
     await page.getByRole("button", { name: "History" }).click();
     await expect(page.locator("span").filter({ hasText: /^Supply Dispatched$/ }).first()).toBeVisible();
 
@@ -1687,10 +1687,10 @@ test.describe("Inventory workflow", () => {
     await page.goto(`${STAFF_BASE}/inventory?tab=queues&queue=awaiting_collection`);
     await page.getByRole("button", { name: `Open request ${requestId} details` }).click();
     await expect(page.getByLabel(`Request #${requestId}`).getByText("Stock information needs review")).toHaveCount(0);
-    await page.getByLabel(`Request #${requestId}`).getByRole("button", { name: "Mark collected" }).click();
-    await expect(page.getByRole("heading", { name: "Mark supply collected" })).toBeVisible();
-    await page.getByRole("button", { name: "Mark collected" }).last().click();
-    await expect(page.getByRole("heading", { name: "Mark supply collected" })).toBeHidden();
+    await page.getByLabel(`Request #${requestId}`).getByRole("button", { name: "Confirm handover" }).click();
+    await expect(page.getByRole("heading", { name: "Confirm supply handover" })).toBeVisible();
+    await page.getByRole("button", { name: "Confirm handover" }).last().click();
+    await expect(page.getByRole("heading", { name: "Confirm supply handover" })).toBeHidden();
 
     const detail = await request.get(`${API_BASE}/restock-requests/${requestId}`, {
       headers: { Authorization: `Bearer ${operator.token}` },
@@ -1733,10 +1733,10 @@ test.describe("Inventory workflow", () => {
     await injectStaffSession(page, operator.token);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/supply-requests`);
-    await page.getByRole("button", { name: /Awaiting collection/i }).click();
+    await page.getByRole("button", { name: /Awaiting pickup/i }).click();
     await expect(page.getByRole("button", { name: `Open request ${requestId} details` })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Claim" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Open fulfilment" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Prepare pack" })).toHaveCount(0);
   });
 
   test("mobile stock history renders movement cards", async ({ request, page }) => {
@@ -1773,24 +1773,16 @@ test.describe("Inventory workflow", () => {
     await injectStaffSession(page, operator.token);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/supply-requests`);
-    const priority = [
-      "Changes",
-      "Needs review",
-      "Shortages",
-      "New requests",
-      "Preparation",
-      "Awaiting collection",
-    ];
-    const counts = body.counts;
-    const keys = [
-      "changes",
-      "reconciliation_required",
-      "shortages",
-      "new_requests",
-      "pick_today",
-      "awaiting_collection",
-    ];
-    const firstNonEmpty = keys.findIndex((key) => Number(counts[key] || 0) > 0);
+    const priority = ["To prepare", "Awaiting pickup", "Needs review"];
+    const toPrepareIds = new Set([
+      ...(body.new_requests || []),
+      ...(body.pick_today || []),
+      ...(body.changes || []),
+      ...(body.shortages || []),
+      ...(body.reconciliation_required || []).filter((row) => row.status === "accepted"),
+    ].map((row) => row.id));
+    const counts = [toPrepareIds.size, body.counts.awaiting_collection, body.counts.reconciliation_required];
+    const firstNonEmpty = counts.findIndex((count) => count > 0);
     if (firstNonEmpty < 0) {
       await expect(page.getByText("Nothing is waiting.")).toBeVisible();
     } else {

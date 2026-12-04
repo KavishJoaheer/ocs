@@ -250,7 +250,7 @@ export function getSupplyRequestActions({ request, role, busy = false } = {}) {
   if (isOperator && status === "pending") {
     actions.push({
       id: "accept",
-      label: "Request Accepted",
+      label: "Accept & prepare",
       kind: "primary",
       disabled,
     });
@@ -268,7 +268,7 @@ export function getSupplyRequestActions({ request, role, busy = false } = {}) {
   if (staff && status === "accepted" && pendingAmendment) {
     actions.push({
       id: "review_amendment",
-      label: "Review requested change",
+      label: "Review changes",
       kind: "primary",
       disabled,
     });
@@ -284,7 +284,7 @@ export function getSupplyRequestActions({ request, role, busy = false } = {}) {
   } else if (isOperator && status === "accepted" && !pendingAmendment) {
     actions.push({
       id: "fulfil",
-      label: "Open fulfilment",
+      label: "Prepare pack",
       kind: "primary",
       disabled,
     });
@@ -302,7 +302,7 @@ export function getSupplyRequestActions({ request, role, busy = false } = {}) {
   if (isOperator && status === "ready" && !(request?.reconciliation_required || request?.linkage_required)) {
     actions.push({
       id: "collect",
-      label: "Mark collected",
+      label: "Confirm handover",
       kind: "primary",
       disabled,
     });

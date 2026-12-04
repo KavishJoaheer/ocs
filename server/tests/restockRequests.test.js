@@ -1676,3 +1676,38 @@ test("rescheduling past a packed batch's expiry sends the request back for repac
   assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchIds[0]).quantity_remaining, 5);
   assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchIds[1]).quantity_remaining, 0);
 });
+
+test("saving a pack and marking it ready is atomic and rejects an outdated packing draft", async () => {
+  const { request, route, itemId } = await requestFromTestBatches("Single packing submission", [collectionDateTwo]);
+  const options = { token: operatorToken };
+  const initialVersion = request.fulfilment.fulfilment.updated_at;
+  const pack = {
+    lines: [{ id: request.fulfilment.items[0].id, picked_quantity: 2, fulfilled_quantity: 2 }],
+    expected_updated_at: initialVersion,
+  };
+  const rejected = await api("PATCH", route, { ...options, body: { status: "ready", packing: pack } });
+  assert.equal(rejected.status, 400);
+  const unchanged = await api("GET", route, options);
+  assert.equal(unchanged.data.request.fulfilment.items[0].fulfilled_quantity, 0);
+  assert.equal(unchanged.data.request.fulfilment.fulfilment.updated_at, initialVersion);
+  assert.equal(unchanged.data.request.timeline.some((event) => event.event_type === "picking_updated"), false);
+
+  const draft = await api("PATCH", `${route}/fulfilment`, { ...options, body: pack });
+  assert.equal(draft.status, 200, JSON.stringify(draft.data));
+  const approvedPack = { ...pack, partial_approved: true, partial_reason: "Doctor requested two units for pickup." };
+  const stale = await api("PATCH", route, { ...options, body: { status: "ready", packing: approvedPack } });
+  assert.equal(stale.status, 409);
+
+  approvedPack.expected_updated_at = draft.data.fulfilment.fulfilment.updated_at;
+  const ready = await api("PATCH", route, { ...options, body: { status: "ready", packing: approvedPack } });
+  assert.equal(ready.status, 200, JSON.stringify(ready.data));
+  assert.equal(ready.data.request.fulfilment.items[0].fulfilled_quantity, 2);
+  assert.deepEqual(ready.data.request.timeline.slice(-2).map((event) => event.event_type),
+    ["partial_fulfilment_approved", "supply_marked_ready"]);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 5);
+
+  const collected = await api("PATCH", route, { ...options, body: { status: "completed" } });
+  assert.equal(collected.status, 200, JSON.stringify(collected.data));
+  assert.equal(collected.data.request.receipt_available, true);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(itemId).quantity, 3);
+});

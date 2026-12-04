@@ -62,28 +62,43 @@ for (const width of [1280,1440,1920]) {
   test(`operator queue shows identifiable previews and stable tabs at ${width}px`, async ({ page, request }) => {
     const fixture=await prepare(request); await open(page,fixture.operator,"/supply-requests?queue=new_requests",width);
     const row=page.getByRole("article",{name:`Supply request ${fixture.pending.id}`,exact:true}); await expect(row).toBeVisible();
+    await expect(page.getByRole("article", { name: `Supply request ${fixture.accepted.id}`, exact: true })).toBeVisible();
     await expect(row).toContainText(`Request #${fixture.pending.id}`); await expect(row).toContainText(fixture.items[0].item_name); await expect(row).toContainText("+1 more");
     await expect(row.getByText("Accept and reserve",{exact:true})).toHaveCount(0);
     await page.evaluate(()=>document.fonts.ready);
-    const tabs=[/^New requests/,/^Preparation/,/^Awaiting collection/,/^History/]; const before=[]; for(const name of tabs) before.push((await page.getByRole("button",{name}).boundingBox()).x);
+    const tabs=[/^To prepare/,/^Awaiting pickup/,/^History/]; const before=[]; for(const name of tabs) before.push((await page.getByRole("button",{name}).boundingBox()).x);
     await page.screenshot({path:`/tmp/ocs-supply-updated-operator-${width}.png`});
     const search=page.getByLabel("Search current supply queue"); await search.fill(fixture.items[3].item_name); await expect(row).toBeVisible(); await expect(page.getByRole("article")).toHaveCount(1);
     await search.fill(`#${fixture.pending.id}`); await expect(row).toBeVisible();
     const response=page.waitForResponse(next=>next.url().includes(`/restock-requests/${fixture.pending.id}`)&&next.request().method()==="PATCH");
-    await row.getByRole("button",{name:"Accept & reserve",exact:true}).click(); expect((await response).ok()).toBeTruthy(); await expect(row).toBeHidden();
+    await row.getByRole("button",{name:"Accept & prepare",exact:true}).click(); expect((await response).ok()).toBeTruthy(); const pack = page.getByRole("dialog", { name: `Fulfil request #${fixture.pending.id}`, exact: true });
+    await expect(pack.getByRole("button", { name: "Pack all reserved items" })).toBeVisible();
+    await pack.getByRole("button", { name: "Close dialog", exact: true }).click();
+    await expect(row.getByRole("button", { name: "Prepare pack" })).toBeVisible();
     for(let i=0;i<tabs.length;i++) expect((await page.getByRole("button",{name:tabs[i]}).boundingBox()).x).toBeCloseTo(before[i],0);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth)).toBeFalsy();
   });
 }
 
 test("doctor desktop creation supports keyboard selection and history stays compact and filtered",async({page,request})=>{
-  const fixture=await prepare(request); const completed=await fixture.complete(); await open(page,fixture.doctor,"/supply-requests");
-  await page.getByRole("button",{name:"New supply request",exact:true}).click(); const modal=page.getByRole("dialog",{name:"Request Supply from OCS",exact:true});
+  const fixture=await prepare(request); const completed=await fixture.complete(); await open(page,fixture.doctor,"/inventory?context=my");
+  await page.getByRole("link",{name:"Request restock",exact:true}).click(); const modal=page.getByRole("dialog",{name:"Request Supply from OCS",exact:true});
   const search=modal.getByLabel("Search OCS stock by name"); await search.fill("Abdominal tapping"); await expect(modal.getByText("No matching stock items. Try another name.")).toBeVisible();
   await search.fill(fixture.items[0].item_name); const option=modal.getByRole("button",{name:new RegExp(fixture.items[0].item_name)}); await option.focus(); await page.keyboard.press("Enter");
-  await expect(modal.getByRole("button",{name:`Increase ${fixture.items[0].item_name}`,exact:true})).toBeVisible();
+  await modal.getByLabel(`Quantity for ${fixture.items[0].item_name}`, { exact: true }).fill("4");
+  await search.fill(fixture.items[1].item_name);
+  await modal.getByRole("button", { name: new RegExp(fixture.items[1].item_name) }).click();
+  await modal.getByLabel(`Quantity for ${fixture.items[1].item_name}`, { exact: true }).fill("2");
+  const pickup = modal.getByLabel("Target collection day");
+  const defaultDate = await pickup.inputValue();
+  expect(defaultDate).toBeTruthy();
+  await pickup.selectOption({ index: 1 });
+  expect(await pickup.inputValue()).not.toBe(defaultDate);
   await modal.getByLabel("Note (optional)").fill("Desktop keyboard request"); await page.screenshot({path:"/tmp/ocs-supply-updated-doctor-compose.png"});
-  const created=page.waitForResponse(next=>next.url().endsWith("/restock-requests")&&next.request().method()==="POST"); await modal.getByRole("button",{name:"Submit request",exact:true}).click(); expect((await created).ok()).toBeTruthy(); await expect(modal).toBeHidden();
+  const created=page.waitForResponse(next=>next.url().endsWith("/restock-requests")&&next.request().method()==="POST"); await modal.getByRole("button",{name:"Submit request",exact:true}).click(); const submitted = (await json(await created)).request;
+  expect(submitted.items.map(({ quantity }) => quantity)).toEqual([4, 2]);
+  expect(submitted.collection_date).not.toBe(defaultDate);
+  await expect(modal).toBeHidden();
   await page.getByRole("button",{name:/^History/}).click(); await page.getByLabel("Search supply requests").fill(`#${completed.id}`);
   const row=page.getByRole("article",{name:`Supply request ${completed.id}`,exact:true}); await expect(row).toBeVisible(); await expect(page.getByRole("article")).toHaveCount(1);
   const insights=page.locator("details").filter({has:page.getByText("Most requested items",{exact:true})}); await expect(insights).not.toHaveAttribute("open","");
@@ -97,18 +112,24 @@ test("doctor desktop creation supports keyboard selection and history stays comp
 test("operator preparation retries a failed load and preserves picking and collection",async({page,request})=>{
   const fixture=await prepare(request); await open(page,fixture.operator,"/supply-requests?queue=pick_today");
   let attempted=0; await page.route(`**/api/restock-requests/${fixture.accepted.id}/fulfilment`,async route=>{if(route.request().method()==="GET"&&attempted++===0)await route.fulfill({status:503,contentType:"application/json",body:JSON.stringify({error:"Pack unavailable. Please retry."})});else await route.continue();});
-  await page.getByLabel("Search current supply queue").fill(`#${fixture.accepted.id}`); await page.getByRole("button",{name:"Open fulfilment",exact:true}).click();
+  await page.getByLabel("Search current supply queue").fill(`#${fixture.accepted.id}`); await page.getByRole("button",{name:"Prepare pack",exact:true}).click();
   const modal=page.getByRole("dialog",{name:`Fulfil request #${fixture.accepted.id}`,exact:true}); await expect(modal.getByRole("alert")).toContainText("Pack unavailable"); await expect(modal.getByRole("button",{name:"Mark supply ready",exact:true})).toHaveCount(0);
   await modal.getByRole("button",{name:"Retry",exact:true}).click(); await expect(modal.getByText(fixture.items[0].item_name,{exact:true})).toBeVisible();
   await expect(modal.getByRole("columnheader",{name:"Requested",exact:true})).toBeVisible(); await expect(modal.getByRole("columnheader",{name:"Shortage",exact:true})).toBeVisible();
   expect((await modal.boundingBox()).width).toBeLessThanOrEqual(1100);
-  await modal.getByLabel(`Picked quantity for ${fixture.items[0].item_name}`).fill("3"); await modal.getByLabel(`Packed quantity for ${fixture.items[0].item_name}`).fill("3"); await page.screenshot({path:"/tmp/ocs-supply-updated-operator-prepare.png"});
-  await modal.getByRole("button",{name:"Mark supply ready",exact:true}).click(); await expect(modal).toBeHidden();
+  await expect(modal.getByLabel(`Picked quantity for ${fixture.items[0].item_name}`)).toHaveCount(0);
+  await modal.getByRole("button", { name: "Pack all reserved items" }).click();
+  const packed = modal.getByLabel(`Packed quantity for ${fixture.items[0].item_name}`);
+  await expect(packed).toHaveValue("3");
+  await packed.fill("2");
+  const approve = modal.getByRole("button", { name: "Approve partial & mark ready", exact: true });
+  await expect(approve).toBeDisabled();
+  await modal.getByLabel("Reason for partial fulfilment").fill("Doctor requested the first two units.");
+  await approve.click(); await expect(modal).toBeHidden();
   expect((await json(await request.get(`${API}/restock-requests/${fixture.accepted.id}`,{headers:fixture.oh}))).request.status).toBe("ready");
-  await page.getByRole("button",{name:/^Awaiting collection/}).click();
-  await page.getByRole("button", { name: `Open request ${fixture.accepted.id} details`, exact: true }).click();
+  await page.getByRole("button",{name:/^Awaiting pickup/}).click();
+  await page.getByRole("article", { name: `Supply request ${fixture.accepted.id}`, exact: true }).getByRole("button", { name: "Reschedule pickup" }).click();
   const detail = page.getByRole("dialog", { name: `Request #${fixture.accepted.id}`, exact: true });
-  await detail.getByText("Reschedule pickup", { exact: true }).click();
   const pickupDate = detail.getByLabel("New pickup date");
   await pickupDate.selectOption({ index: 1 });
   const rescheduledDate = await pickupDate.inputValue();
@@ -119,10 +140,10 @@ test("operator preparation retries a failed load and preserves picking and colle
   expect(rescheduled.request.collection_date).toBe(rescheduledDate);
   await expect(detail.getByText("Pickup rescheduled", { exact: true })).toBeVisible();
   await detail.getByRole("button", { name: "Close dialog", exact: true }).click();
-  await page.getByRole("button",{name:"Mark collected",exact:true}).click(); await expect(page.getByRole("heading",{name:"Mark supply collected",exact:true})).toBeVisible();
-  const collectionModal=page.getByRole("dialog",{name:"Mark supply collected",exact:true});
+  await page.getByRole("button",{name:"Confirm handover",exact:true}).click(); await expect(page.getByRole("heading",{name:"Confirm supply handover",exact:true})).toBeVisible();
+  const collectionModal=page.getByRole("dialog",{name:"Confirm supply handover",exact:true});
   const collected=page.waitForResponse(next=>next.url().endsWith(`/restock-requests/${fixture.accepted.id}`)&&next.request().method()==="PATCH");
-  await collectionModal.getByRole("button",{name:"Mark collected",exact:true}).click(); expect((await collected).ok()).toBeTruthy(); await expect(collectionModal).toBeHidden();
+  await collectionModal.getByRole("button",{name:"Confirm handover",exact:true}).click(); expect((await collected).ok()).toBeTruthy(); await expect(collectionModal).toBeHidden();
   const result=await json(await request.get(`${API}/restock-requests/${fixture.accepted.id}`,{headers:fixture.oh})); expect(result.request.status).toBe("completed"); expect(result.request.transfer_transaction_id).toBeTruthy();
 });
 
@@ -151,7 +172,7 @@ test("operator desktop navigation separates supply requests from warehouse tasks
   const fixture = await prepare(request);
   await open(page, fixture.operator, "/inventory");
   await expect(page.getByRole("heading", { name: "Warehouse tasks", exact: true })).toBeVisible();
-  for (const name of [/^New requests/, /^Preparation/, /^Awaiting collection/, /^History/]) {
+  for (const name of [/^To prepare/, /^Awaiting pickup/, /^History/]) {
     await expect(page.getByRole("button", { name })).toHaveCount(0);
   }
   const inventory = page.getByRole("link", { name: "Inventory", exact: true });
@@ -179,10 +200,10 @@ for (const width of [390, 820, 1023]) {
     await expect(page.getByRole("heading", { level: 1, name: "Tasks", exact: true })).toBeVisible();
     await expect(page.getByRole("article", { name: `Supply request ${fixture.pending.id}`, exact: true })).toBeVisible();
     await expect(page.getByRole("link", { name: /^Supply requests/ })).toBeHidden();
-    await expect(page.getByRole("button", { name: /^Preparation/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^To prepare/ })).toBeVisible();
     await page.setViewportSize({ width: 1024, height: 900 });
     await expect(page).toHaveURL(`${STAFF}/supply-requests?queue=new_requests`);
-    await expect(page.getByRole("button", { name: /^Preparation/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^To prepare/ })).toBeVisible();
     await page.setViewportSize({ width, height: 900 });
     await expect(page).toHaveURL(`${STAFF}/inventory?queue=new_requests&tab=queues`);
     expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBeFalsy();
