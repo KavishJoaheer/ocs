@@ -38,6 +38,8 @@ function recordOcsCatalogExclusion(itemName, userId = null) {
       item_name = excluded.item_name,
       excluded_at = CURRENT_TIMESTAMP,
       excluded_by_user_id = excluded.excluded_by_user_id
+    WHERE ocs_catalog_exclusions.item_name IS NOT excluded.item_name
+       OR ocs_catalog_exclusions.excluded_by_user_id IS NOT excluded.excluded_by_user_id
   `).run(key, label, userId || null);
 }
 

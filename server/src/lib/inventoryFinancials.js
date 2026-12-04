@@ -64,7 +64,7 @@ function stockFinancials(rows) {
     const cost=Number(row.unit_cost_snapshot ?? row.cost_price ?? 0);
     const price=Number(row.unit_price_snapshot ?? row.selling_price ?? 0);
     const meta = parse(row.current_meta_json || row.meta_json);
-    if (kind !== 'restock_in') gross += qty*cost;
+    if (kind !== 'restock_in' && kind !== 'catalogue_replacement') gross += qty*cost;
     if (kind === 'sell') { sales += sign*qty*price; saleCost += sign*qty*cost; }
     if (kind === 'wastage') { loss += sign*qty*cost; lossUnits += sign*qty; }
     if (['sell','wastage','remove','stock_out'].includes(kind)) consumed += sign*qty*cost;

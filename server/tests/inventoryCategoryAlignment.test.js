@@ -138,7 +138,7 @@ test("category alignment moves warehouse and doctor rows without changing stock 
   const first = alignInventoryCategories();
   assert.ok(first.updated >= TARGET_ITEMS.length * 3);
   const activeDoctorCount = Number(db.prepare("SELECT COUNT(*) AS count FROM doctors WHERE deleted_at IS NULL").get().count);
-  assert.equal(first.inserted, 12 * (activeDoctorCount + 1));
+  assert.equal(first.inserted, 13 * (activeDoctorCount + 1));
   assert.equal(first.renamed, 3);
   assert.equal(first.conflicts, 0);
 
@@ -949,7 +949,7 @@ test("new oral drugs are stocked in every catalogue and reuse matching legacy st
   db.exec("SAVEPOINT oral_drug_additions_test");
   try {
     const names = [
-      "Tab Zocin (Azithromycin)", "Sachet Monuril 3g",
+      "Tab Zocin (Azithromycin)", "Sachet Monuril 3g", "Celestene Drops",
       "Aclav 500mg/62.5mg", "Duphalac Syrup", "Sachet Nugene",
     ];
     const doctors = db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id").all();
@@ -1016,18 +1016,19 @@ test("new oral drugs are stocked in every catalogue and reuse matching legacy st
   }
 });
 
-test("withdrawn oral drugs archive with traceable write-offs after stock is reconciled", () => {
-  db.exec("SAVEPOINT oral_drug_withdrawals_test");
+test("oral drug replacements restore the intended listing and retain traceable stock", () => {
+  db.exec("SAVEPOINT oral_drug_replacement_test");
   try {
     const folder = db.prepare("SELECT id FROM inventory_folders WHERE name = ? AND owner_doctor_id IS NULL LIMIT 1");
     const oralId = folder.get("Oral Drugs").id;
     const pediatricId = folder.get("Pediatric Drugs").id;
     const doctorId = db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id LIMIT 1").get().id;
+    const { recordOcsCatalogExclusion, isOcsCatalogExcluded } = require("../src/lib/ocsCatalogExclusions");
     const insert = db.prepare(`
       INSERT INTO inventory (item_name, item_kind, folder_id, stock_scope, owner_doctor_id, quantity, unit)
       VALUES (?, 'stock', ?, ?, ?, ?, 'unit')
     `);
-    const emptyRows = ["Azithro tablets", "Celestene Drops"].flatMap((name) => [
+    const emptyRows = ["Azithro tablets", "Celestene"].flatMap((name) => [
       Number(insert.run(name, oralId, "ocs", null, 0).lastInsertRowid),
       Number(insert.run(name, oralId, "doctor", doctorId, 0).lastInsertRowid),
     ]);
@@ -1035,11 +1036,13 @@ test("withdrawn oral drugs archive with traceable write-offs after stock is reco
     const nugeneBag = Number(insert.run("Nugene O", oralId, "doctor", doctorId, 0).lastInsertRowid);
     const otherFolder = Number(insert.run("Azithro tablets", pediatricId, "ocs", null, 0).lastInsertRowid);
     const sameBrand = db.prepare("SELECT id FROM inventory WHERE item_name = 'Sachet Nugene' AND stock_scope = 'ocs'").get().id;
-    const insertBatch = db.prepare(`
-      INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost)
-      VALUES (?, ?, '2040-01-01', 10)
-    `);
-    const batchId = Number(insertBatch.run(nugeneWarehouse, 2).lastInsertRowid);
+    const drops = db.prepare("SELECT id FROM inventory WHERE item_name = 'Celestene Drops'").all();
+    db.prepare("UPDATE inventory SET archived_at = CURRENT_TIMESTAMP WHERE item_name = 'Celestene Drops'").run();
+    recordOcsCatalogExclusion("Celestene Drops");
+    const batchId = Number(db.prepare(`
+      INSERT INTO inventory_batches (item_id, quantity_remaining, expiry_date, unit_cost, supplier_name, received_date)
+      VALUES (?, 2, '2040-01-01', 10, 'Fixture supplier', '2026-01-01')
+    `).run(nugeneWarehouse).lastInsertRowid);
     const movementId = Number(db.prepare(`
       INSERT INTO inventory_movements (item_id, movement_type, quantity, previous_quantity, next_quantity)
       VALUES (?, 'out', 1, 1, 0)
@@ -1056,37 +1059,37 @@ test("withdrawn oral drugs archive with traceable write-offs after stock is reco
     assert.ok(readItem.get(nugeneBag).archived_at);
     assert.equal(readItem.get(otherFolder).archived_at, null);
     assert.equal(readItem.get(sameBrand).archived_at, null);
+    assert.equal(isOcsCatalogExcluded("Celestene Drops"), false);
+    for (const { id } of drops) assert.equal(readItem.get(id).archived_at, null);
     syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
     assert.ok(readItem.get(nugeneBag).archived_at);
 
     db.prepare("UPDATE inventory_batches SET quantity_remaining = 3 WHERE id = ?").run(batchId);
-    const reconciled = alignInventoryCategories();
-    assert.equal(reconciled.archived, 1);
-    assert.equal(reconciled.written_off, 1);
-    assert.equal(reconciled.blocked, 0);
+    const second = alignInventoryCategories();
+    assert.equal(second.written_off, 0);
+    assert.equal(second.archived, 1);
     assert.equal(readItem.get(nugeneWarehouse).quantity, 0);
     assert.ok(readItem.get(nugeneWarehouse).archived_at);
-    const writeOff = db.prepare(`
-      SELECT id, quantity, previous_quantity, next_quantity FROM inventory_movements
-      WHERE item_id = ? AND reference_type = 'catalogue_retirement'
-    `).get(nugeneWarehouse);
-    assert.deepEqual([writeOff.quantity, writeOff.previous_quantity, writeOff.next_quantity], [3, 3, 0]);
+    assert.deepEqual(readItem.get(sameBrand), { quantity: 3, archived_at: null });
     assert.deepEqual(db.prepare(`
-      SELECT batch_id, quantity, expiry_date, unit_cost FROM inventory_movement_allocations WHERE movement_id = ?
-    `).all(writeOff.id), [{ batch_id: batchId, quantity: 3, expiry_date: "2040-01-01", unit_cost: 10 }]);
+      SELECT item_id, quantity_remaining, expiry_date, unit_cost, supplier_name, received_date
+      FROM inventory_batches WHERE source_batch_id = ?
+    `).get(batchId), {
+      item_id: sameBrand, quantity_remaining: 3, expiry_date: "2040-01-01", unit_cost: 10,
+      supplier_name: "Fixture supplier", received_date: "2026-01-01",
+    });
     assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(batchId).quantity_remaining, 0);
-
-    const bagBatchId = Number(insertBatch.run(nugeneBag, 3).lastInsertRowid);
-    db.prepare("UPDATE inventory SET quantity = 3, archived_at = NULL WHERE id = ?").run(nugeneBag);
-    syncDoctorStockFromOcsSync({ skipInit: true, pruneExtras: true });
-    assert.deepEqual(readItem.get(nugeneBag), { quantity: 3, archived_at: null });
-    assert.equal(db.prepare("SELECT quantity_remaining FROM inventory_batches WHERE id = ?").get(bagBatchId).quantity_remaining, 3);
-
-    assert.equal(alignInventoryCategories().archived, 1);
-    assert.ok(readItem.get(nugeneBag).archived_at);
+    assert.deepEqual(db.prepare(`
+      SELECT item_id, movement_type, quantity FROM inventory_movements
+      WHERE action_type = 'catalogue_replacement' AND item_id IN (?, ?) ORDER BY id
+    `).all(nugeneWarehouse, sameBrand), [
+      { item_id: nugeneWarehouse, movement_type: "out", quantity: 3 },
+      { item_id: sameBrand, movement_type: "in", quantity: 3 },
+    ]);
     assert.equal(alignInventoryCategories().archived, 0);
+    assert.equal(readItem.get(sameBrand).quantity, 3);
   } finally {
-    db.exec("ROLLBACK TO oral_drug_withdrawals_test; RELEASE oral_drug_withdrawals_test");
+    db.exec("ROLLBACK TO oral_drug_replacement_test; RELEASE oral_drug_replacement_test");
   }
 });
 

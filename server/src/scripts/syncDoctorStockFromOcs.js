@@ -5,7 +5,7 @@
  */
 
 const { db, initializeDatabase } = require("../db");
-const { oralDrugCatalogueAdditions, withdrawnOralDrugNames } = require("../config/ocsOralDrugsExtension");
+const { oralDrugCatalogueAdditions, oralDrugCatalogueReplacements } = require("../config/ocsOralDrugsExtension");
 const { renameDoctorBagCatalogue } = require("../lib/doctorBagCatalogueSync");
 const { STOCK_CATALOGUE_RENAMES } = require("../lib/inventoryCategoryAlignment");
 
@@ -15,7 +15,7 @@ const LEGACY_BAG_NAMES = [
   ["N/S 500ml", "IV N/S 500ml"],
 ];
 const ORAL_DRUG_ADDITION_KEYS = new Set(oralDrugCatalogueAdditions.map(({ name }) => name.toLowerCase()));
-const WITHDRAWN_ORAL_DRUG_KEYS = new Set(withdrawnOralDrugNames.map((name) => name.toLowerCase()));
+const REPLACED_ORAL_DRUG_KEYS = new Set(oralDrugCatalogueReplacements.flatMap(({ aliases }) => aliases.map((name) => name.toLowerCase())));
 const CATALOGUE_ALIAS_GROUPS = [
   ...STOCK_CATALOGUE_RENAMES.map(({ from, to }) => [from, to]),
   ...oralDrugCatalogueAdditions.filter(({ aliases }) => aliases).map(({ name, aliases }) => [name, ...aliases]),
@@ -47,10 +47,10 @@ function getOcsMasterItems() {
     .all();
 }
 
-function isWithdrawnOralDrug(row) {
+function isReplacedOralDrug(row) {
   return row.folder_name === "Oral Drugs"
     && row.item_kind === "stock"
-    && WITHDRAWN_ORAL_DRUG_KEYS.has(row.item_name.trim().toLowerCase());
+    && REPLACED_ORAL_DRUG_KEYS.has(row.item_name.trim().toLowerCase());
 }
 
 function getActiveDoctors() {
@@ -236,7 +236,7 @@ function pruneDoctorItemsNotInOcsCatalog(doctorId, ocsNameKeys) {
   doctorItems.forEach((row) => {
     const key = String(row.item_name || "").trim().toLowerCase();
     if (ocsNameKeys.has(key)) return;
-    if (isWithdrawnOralDrug(row)) {
+    if (isReplacedOralDrug(row)) {
       blocked += 1;
       return;
     }
@@ -304,7 +304,7 @@ function syncDoctorStockFromOcsSync({ skipInit = false, pruneExtras = true, inse
     initializeDatabase();
   }
 
-  const ocsItems = getOcsMasterItems().filter((item) => !isWithdrawnOralDrug(item));
+  const ocsItems = getOcsMasterItems().filter((item) => !isReplacedOralDrug(item));
   if (!ocsItems.length) {
     return {
       doctors: 0,

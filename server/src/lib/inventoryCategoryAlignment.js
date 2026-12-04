@@ -1,8 +1,7 @@
 const { db } = require("../db");
-const { oralDrugCatalogueAdditions, withdrawnOralDrugNames } = require("../config/ocsOralDrugsExtension");
-const { recordMovementAllocations } = require("./inventoryMovementAllocations");
-const { consumeAllocatedBatches, previewAllocations } = require("./inventoryOperations");
+const { oralDrugCatalogueAdditions } = require("../config/ocsOralDrugsExtension");
 const { recordOcsCatalogExclusion } = require("./ocsCatalogExclusions");
+const { replaceOralDrugCatalogue } = require("./oralDrugCatalogueReplacement");
 
 const STOCK_CATALOGUE_RENAMES = [
   { from: "IV Esomeprazole 80mg", to: "Esomeprazole 40mg" },
@@ -189,17 +188,13 @@ const RETIRED_OCS_CATALOG_ITEMS = [
   ...RETIRED_OCS_SERVICE_ITEMS,
 ];
 
-function writeOffRetiredSkuRow(row, writeOffQty, batchEvidence = null) {
-  if (batchEvidence) {
-    consumeAllocatedBatches(batchEvidence.allocations);
-  } else {
-    db.prepare(`
-      UPDATE inventory_batches
-      SET quantity_remaining = 0,
-          row_version = COALESCE(row_version, 1) + 1
-      WHERE item_id = ? AND quantity_remaining > 0
-    `).run(row.id);
-  }
+function writeOffRetiredSkuRow(row, writeOffQty) {
+  db.prepare(`
+    UPDATE inventory_batches
+    SET quantity_remaining = 0,
+        row_version = COALESCE(row_version, 1) + 1
+    WHERE item_id = ? AND quantity_remaining > 0
+  `).run(row.id);
   db.prepare(`
     UPDATE inventory
     SET quantity = 0,
@@ -214,12 +209,8 @@ function writeOffRetiredSkuRow(row, writeOffQty, batchEvidence = null) {
     performed_by_role: "system",
     stock_scope: row.stock_scope,
     owner_doctor_id: row.owner_doctor_id || null,
-    ...(batchEvidence && {
-      allocations: batchEvidence.allocations,
-      estimated_value: batchEvidence.estimated_value,
-    }),
   });
-  const movement = db.prepare(`
+  db.prepare(`
     INSERT INTO inventory_movements (
       item_id, movement_type, quantity, previous_quantity, next_quantity, doctor_id,
       recorded_by_user_id, note, action_type, reference_type, reference_id, meta_json
@@ -233,7 +224,6 @@ function writeOffRetiredSkuRow(row, writeOffQty, batchEvidence = null) {
     String(row.id),
     metaJson,
   );
-  if (batchEvidence) recordMovementAllocations(movement.lastInsertRowid, batchEvidence.allocations);
   db.prepare(`
     INSERT INTO inventory_audit_logs (
       action_type, item_id, item_name, quantity, reason,
@@ -338,42 +328,29 @@ function retireRemovedOcsCatalogItems() {
       WHERE LOWER(TRIM(i.item_name)) = LOWER(TRIM(?))
         AND i.archived_at IS NULL
     `;
-    const catalogueLocations = `
+    const loadRows = db.prepare(`
+      ${rowSelect}
         AND (
           (i.stock_scope = 'ocs' AND i.owner_doctor_id IS NULL)
           OR (i.stock_scope = 'doctor' AND i.owner_doctor_id IS NOT NULL)
-        )`;
-    const loadRows = db.prepare(`${rowSelect} ${catalogueLocations}`);
-    const loadOralStockRows = db.prepare(`
-      ${rowSelect} ${catalogueLocations}
-        AND i.item_kind = 'stock'
-        AND i.folder_id IN (SELECT id FROM inventory_folders WHERE name = 'Oral Drugs')
+        )
     `);
     const loadWarehouseRows = db.prepare(`
       ${rowSelect}
         AND i.stock_scope = 'ocs'
         AND i.owner_doctor_id IS NULL
     `);
-    function retireRows(itemName, rows, { requireBatchEvidence = false } = {}) {
+    function retireRows(itemName, rows) {
       recordOcsCatalogExclusion(itemName);
       for (const row of rows) {
-        const onHand = Number(row.quantity || 0);
-        const batchQty = Number(row.live_batch_quantity || 0);
-        const writeOffQty = Math.max(onHand, batchQty);
-        if (Number(row.reserved_quantity || 0) > 0 || (requireBatchEvidence && onHand !== batchQty)) {
-          blocked += 1;
-          continue;
-        }
-        const batchEvidence = requireBatchEvidence && writeOffQty > 0
-          ? previewAllocations(row.id, writeOffQty, { includeExpired: true })
-          : null;
-        if (batchEvidence && !batchEvidence.can_fulfil) {
+        const writeOffQty = Math.max(Number(row.quantity || 0), Number(row.live_batch_quantity || 0));
+        if (Number(row.reserved_quantity || 0) > 0) {
           blocked += 1;
           continue;
         }
         leaveRetiredItemOutOfOpenStocktakes(row);
         if (writeOffQty > 0) {
-          writeOffRetiredSkuRow(row, writeOffQty, batchEvidence);
+          writeOffRetiredSkuRow(row, writeOffQty);
           writtenOff += 1;
         }
         archived += Number(db.prepare(`
@@ -388,9 +365,6 @@ function retireRemovedOcsCatalogItems() {
     for (const itemName of names) retireRows(itemName, loadRows.all(itemName));
     for (const itemName of RETIRED_OCS_WAREHOUSE_ONLY_SKUS) {
       retireRows(itemName, loadWarehouseRows.all(itemName));
-    }
-    for (const itemName of withdrawnOralDrugNames) {
-      retireRows(itemName, loadOralStockRows.all(itemName), { requireBatchEvidence: true });
     }
     return { archived, blocked, written_off: writtenOff };
   })();
@@ -488,20 +462,21 @@ function alignInventoryCategories() {
   `);
 
   const align = db.transaction(() => {
-    let updated = 0;
+    const locations = [
+      { scope: "ocs", ownerDoctorId: null },
+      ...db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id").all()
+        .map((doctor) => ({ scope: "doctor", ownerDoctorId: Number(doctor.id) })),
+    ];
+    let { updated, renamed, archived, blocked } = replaceOralDrugCatalogue(
+      globalFolderId("Oral Drugs"), locations, leaveRetiredItemOutOfOpenStocktakes,
+    );
     let inserted = 0;
-    let renamed = 0;
     let conflicts = 0;
     for (const rule of STOCK_CATALOGUE_RENAMES) {
       const result = renameStockCatalogueItem(rule);
       renamed += result.renamed;
       conflicts += result.conflicts;
     }
-    const locations = [
-      { scope: "ocs", ownerDoctorId: null },
-      ...db.prepare("SELECT id FROM doctors WHERE deleted_at IS NULL ORDER BY id").all()
-        .map((doctor) => ({ scope: "doctor", ownerDoctorId: Number(doctor.id) })),
-    ];
     for (const rule of CATEGORY_RULES) {
       if (rule.respectArchivedMaster && findArchivedMaster.get(rule.itemName)) continue;
       const folderId = globalFolderId(rule.folderName);
@@ -634,15 +609,15 @@ function alignInventoryCategories() {
           SELECT id FROM inventory WHERE item_kind = 'service' AND archived_at IS NULL
         )
     `).run();
-    return { updated, inserted, renamed, conflicts };
+    return { updated, inserted, renamed, conflicts, archived, blocked };
   });
 
   const aligned = align();
   const retired = retireRemovedOcsCatalogItems();
   return {
     ...aligned,
-    archived: retired.archived,
-    blocked: retired.blocked,
+    archived: aligned.archived + retired.archived,
+    blocked: aligned.blocked + retired.blocked,
     written_off: retired.written_off,
   };
 }
