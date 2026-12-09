@@ -1,4 +1,5 @@
 export const SUPPLY_QUEUE_IDS = [
+  "supply",
   "to_prepare", "new_requests", "pick_today", "awaiting_collection", "changes",
   "shortages", "reconciliation_required", "history",
 ];

@@ -1754,6 +1754,29 @@ function omitItemLots(items) {
   });
 }
 
+function warehouseTasks(activeItems) {
+  const deliveries = db.prepare(`
+    SELECT s.id, s.supplier, s.delivery_note
+    FROM inventory_shipments s
+    WHERE EXISTS (SELECT 1 FROM inventory_staging line WHERE line.shipment_id = s.id AND line.status = 'pending')
+    ORDER BY s.imported_at, s.id
+  `).all();
+  const counts = listStocktakeSessions({ includeHistory: false })
+    .filter((session) => ["draft", "in_progress", "recount_required"].includes(session.status))
+    .map(({ id, folder_name, status, conflict_count }) => ({ id, folder_name, status, conflict_count }));
+  const expiry = activeItems.filter(isMissingExpiryItem).flatMap((stock) => {
+    const { id, item_name, unbatched_quantity, row_version } = stock;
+    const item = { id, item_name, unbatched_quantity, row_version };
+    const tasks = stock.lots.filter((lot) => lot.quantity_remaining > 0 && lot.missing_expiry)
+      .map(({ id, quantity_remaining, unit_cost, row_version }) => ({
+        item, batch: { id, quantity_remaining, unit_cost, row_version, missing_expiry: true },
+      }));
+    if (unbatched_quantity > 0) tasks.push({ item, batch: null });
+    return tasks;
+  });
+  return { deliveries, counts, expiry };
+}
+
 function getPayload(req, selectedDoctorId = null, doctorContext = "my") {
   ensureInfrastructure();
   const role = req.auth.role;
@@ -1887,6 +1910,7 @@ function getPayload(req, selectedDoctorId = null, doctorContext = "my") {
     shipments,
     incoming_shipments: shipments.filter((row) => row.in_incoming_queue),
     stocktake_sessions: stocktakeSessions,
+    ...(warehouseManager && workspaceView === "queues" ? { warehouse_tasks: warehouseTasks(activeItems) } : {}),
     emergency_restock_enabled: role === "doctor" ? isDoctorEmergencyRestockEnabled() : false,
     compare_rows: compareRows,
     my_consumption_rows: doctorId ? getDoctorConsumptionRecord(doctorId) : [],

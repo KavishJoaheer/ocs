@@ -60,6 +60,19 @@ function stockValueDisplay(stock, warehouseValue) {
   return { value: formatRupees(known), hint: undefined };
 }
 
+export function StockReports({ stock = {}, warehouseValue, services, onExportIssues, onDownloadInventory }) {
+  const valuation = stockValueDisplay(stock, warehouseValue);
+  return <section aria-label="Stock reports" className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl bg-slate-50 px-4 py-2 text-sm">
+    {!services && <div>
+      <p className="text-xs text-slate-600">{stock.value_title || (stock.location_kind === "bag" ? "Bag value" : "Warehouse value")}</p>
+      <strong>{valuation.value}</strong>
+      {valuation.hint && <p className="text-xs text-slate-600">{valuation.hint}</p>}
+    </div>}
+    {!services && <button type="button" className="min-h-11 font-semibold text-[#23797f]" onClick={onExportIssues}>Export issues</button>}
+    {onDownloadInventory && <button type="button" className="min-h-11 font-semibold text-[#23797f]" onClick={onDownloadInventory}>Download inventory</button>}
+  </section>;
+}
+
 function useHorizontalOverflow(watch) {
   const ref = useRef(null);
   const [overflowing, setOverflowing] = useState(false);
@@ -112,7 +125,6 @@ export default function InventoryTabSummaries({
   tab,
   summaries,
   chaseCounts,
-  warehouseValue,
   filters,
   onFilter,
   onOpenIncoming,
@@ -203,26 +215,17 @@ export default function InventoryTabSummaries({
   }
 
   const stock = summaries?.stock || {};
-  const valueDisplay = stockValueDisplay(stock, warehouseValue);
   const low = stock.low_stock ?? chaseCounts?.low ?? 0;
   const out = stock.out_of_stock ?? chaseCounts?.out ?? 0;
   const near = stock.near_expiry ?? chaseCounts?.near ?? 0;
   const missing = stock.missing_expiry ?? chaseCounts?.missing ?? 0;
   const expired = stock.expired ?? chaseCounts?.expired ?? 0;
   const reconciliation = Number(stock.reconciliation_required ?? chaseCounts?.reconciliation ?? 0);
-  const isBag = stock.location_kind === "bag";
   const chaseColumns = reconciliation > 0 ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5";
 
   return (
     <div className="rounded-2xl border border-slate-200/80 bg-white p-2 sm:p-3 md:p-4">
       <div className="flex flex-col gap-3">
-        <div className="min-w-0 px-2 pt-1 sm:px-0 sm:pt-0">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            {stock.value_title || (isBag ? "Bag value" : "Stock value")}
-          </p>
-          <p className="mt-0.5 text-lg font-semibold text-slate-950">{valueDisplay.value}</p>
-          {valueDisplay.hint ? <p className="mt-0.5 max-w-xl text-xs leading-snug text-slate-600">{valueDisplay.hint}</p> : null}
-        </div>
         <div className="relative min-w-0">
           <div ref={chaseRef} className={`flex w-full min-w-0 gap-1.5 overflow-x-auto pb-0.5 lg:grid lg:overflow-visible lg:pb-0 ${chaseColumns}`}>
             <StockAttentionButton label="Low stock" compactLabel="Low" value={low} tone={Number(low) > 0 ? "rose" : "slate"} active={filters?.low} onClick={() => onFilter?.("low")} />

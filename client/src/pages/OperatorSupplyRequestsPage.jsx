@@ -10,6 +10,7 @@ export default function OperatorSupplyRequestsPage() {
   const { search } = useLocation();
   if (compact) {
     const params = new URLSearchParams(search);
+    if (!params.get("queue")) params.set("queue", "supply");
     params.set("tab", "queues");
     return <Navigate to={`/inventory?${params}`} replace />;
   }

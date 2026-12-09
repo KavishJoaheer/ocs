@@ -10,7 +10,6 @@ import {
   ChevronRight,
   ChevronUp,
   Download,
-  Ellipsis,
   Minus,
   MinusCircle,
   MoreVertical,
@@ -38,10 +37,11 @@ import DoctorTransferModal from "../components/inventory/DoctorTransferModal.jsx
 import ExceptionalCorrectionModal from "../components/inventory/ExceptionalCorrectionModal.jsx";
 import InventoryQuantitySummary from "../components/inventory/InventoryQuantitySummary.jsx";
 import InventoryWorkspaceHeader from "../components/inventory/InventoryWorkspaceHeader.jsx";
+import WarehouseTasks from "../components/inventory/WarehouseTasks.jsx";
 import InventoryStockHealth from "../components/inventory/InventoryStockHealth.jsx";
 import MobileDoctorInventory from "../components/inventory/MobileDoctorInventory.jsx";
 import "../components/inventory/inventoryWorkspace.css";
-import InventoryTabSummaries from "../components/inventory/InventoryTabSummaries.jsx";
+import InventoryTabSummaries, { StockReports } from "../components/inventory/InventoryTabSummaries.jsx";
 import ItemEditorModal from "../components/inventory/ItemEditorModal.jsx";
 import ClinicalGuide from "../components/inventory/ClinicalGuide.jsx";
 import TransferReceiptModal from "../components/inventory/TransferReceiptModal.jsx";
@@ -59,7 +59,7 @@ import {
 } from "../lib/inventoryAccess.js";
 import { useAuth } from "../hooks/useAuth.jsx";
 import { useIsMobile } from "../hooks/useIsMobile.js";
-import { SUPPLY_QUEUE_IDS } from "../lib/operatorQueues.js";
+import { SUPPLY_QUEUE_IDS, WAREHOUSE_QUEUE_IDS } from "../lib/operatorQueues.js";
 import { api, ApiError } from "../lib/api.js";
 import { buildInventoryListQuery } from "../lib/inventoryFolders.js";
 import {
@@ -281,7 +281,7 @@ function InventoryStatusChips({ item, hideCost = false }) {
           Out
         </span>
       ) : null}
-      {isLow ? (
+      {isLow && !isOut ? (
         <span
           role="status"
           aria-label="Stock status: At or below par"
@@ -2970,8 +2970,7 @@ function InventoryContent() {
   const [correction, setCorrection] = useState(null);
   const [batchOpeningData, setBatchOpeningData] = useState(null);
   const [stockFiltersOpen, setStockFiltersOpen] = useState(false);
-  const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
-  const headerActionsButtonRef = useRef(null);
+  const [stockReportsOpen, setStockReportsOpen] = useState(false);
   const [unpricedFromBags, setUnpricedFromBags] = useState(false);
   const [showUnpricedOnly, setShowUnpricedOnly] = useState(false);
   const [showLowStockOnly, setShowLowStockOnly] = useState(false);
@@ -2994,8 +2993,10 @@ function InventoryContent() {
     const tab = searchParams.get("tab");
     if (tab === "shipments" || tab === "count" || tab === "stock" || tab === "queues" || tab === "bags") {
       setLogisticsTab(tab);
+    } else if (!tab) {
+      setLogisticsTab(user.role === "operator" ? "queues" : "stock");
     }
-  }, [searchParams]);
+  }, [searchParams, user.role]);
   const inventoryTabListRef = useRef(null);
   const [emergencyRestockEnabled, setEmergencyRestockEnabled] = useState(false);
   const isDoctor = user.role === "doctor";
@@ -3075,7 +3076,7 @@ function InventoryContent() {
     selectedContextDoctorId,
     data?.selected_doctor_stock,
   ]);
-  const viewItems = useMemo(() => (desktopWorkspace || showMobileDoctorBag || isAdmin) ? items.filter(item => stockKind === "services" ? item.item_kind === "service" : item.item_kind !== "service") : items, [items, desktopWorkspace, showMobileDoctorBag, isAdmin, stockKind]);
+  const viewItems = useMemo(() => (desktopWorkspace || showMobileDoctorBag || canManageOcs) ? items.filter(item => stockKind === "services" ? item.item_kind === "service" : item.item_kind !== "service") : items, [items, desktopWorkspace, showMobileDoctorBag, canManageOcs, stockKind]);
   /** Always show all seven category pills; empty categories display an empty list. */
   const categoryFolders = folders;
   const inventoryListQuery = useMemo(
@@ -3141,8 +3142,8 @@ function InventoryContent() {
   const inventoryTableScrollClass = isOperator
     ? "max-h-[min(calc(100svh-16rem),960px)]"
     : "max-h-[560px]";
-  const doctorDesktopBagTable = isDoctor && doctorViewIsMy && !((desktopWorkspace || isAdmin) && stockKind === "services");
-  const staffDoctorBagTable = canManageOcs && !contextIsOcs && !((desktopWorkspace || isAdmin) && stockKind === "services");
+  const doctorDesktopBagTable = isDoctor && doctorViewIsMy && !((desktopWorkspace || canManageOcs) && stockKind === "services");
+  const staffDoctorBagTable = canManageOcs && !contextIsOcs && !((desktopWorkspace || canManageOcs) && stockKind === "services");
   const stickyInventoryActions = doctorDesktopBagTable || staffDoctorBagTable;
   const inventoryActionsColWidth = stickyInventoryActions ? "28%" : "9.75rem";
   const inventoryTableMinWidth = doctorDesktopBagTable ? "56rem" : stickyInventoryActions ? "48rem" : "42rem";
@@ -3278,31 +3279,6 @@ function InventoryContent() {
       window.removeEventListener(DOCTOR_BAG_INVENTORY_EVENT, handleInventoryRefresh);
     };
   }, [load, selectedContextDoctorId, doctorContext]);
-
-  useEffect(() => {
-    setHeaderActionsOpen(false);
-  }, [logisticsTab]);
-
-  useEffect(() => {
-    if (!headerActionsOpen) return undefined;
-    const onKey = (event) => {
-      if (event.key === "Escape") {
-        setHeaderActionsOpen(false);
-        headerActionsButtonRef.current?.focus();
-      }
-    };
-    const onPointer = (event) => {
-      if (headerActionsButtonRef.current?.contains(event.target)) return;
-      if (event.target?.closest?.("[data-inventory-header-menu]")) return;
-      setHeaderActionsOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("pointerdown", onPointer);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("pointerdown", onPointer);
-    };
-  }, [headerActionsOpen]);
 
   useEffect(() => {
     if (user?.role !== "doctor" || !user?.id || !user?.doctor_id) {
@@ -3456,7 +3432,7 @@ function InventoryContent() {
     unpricedFromBags,
     unpricedProductKeys,
   ]);
-  const serviceOnlyView = desktopWorkspace ? stockKind === "services" : filteredItems.length > 0 && filteredItems.every((item) => item.item_kind === "service");
+  const serviceOnlyView = desktopWorkspace || canManageOcs ? stockKind === "services" : filteredItems.length > 0 && filteredItems.every((item) => item.item_kind === "service");
 
   const sortedItems = useMemo(() => {
     const rows = [...filteredItems];
@@ -3708,7 +3684,7 @@ function InventoryContent() {
   }
 
   function applyChaseFilter(kind) {
-    if (desktopWorkspace || showMobileDoctorBag || isAdmin) setStockKind("stock");
+    if (desktopWorkspace || showMobileDoctorBag || canManageOcs) setStockKind("stock");
     const next =
       (kind === "low" && showLowStockOnly) ||
       (kind === "out" && showOutOfStockOnly) ||
@@ -3726,13 +3702,11 @@ function InventoryContent() {
     setShowExpiredOnly(next === "expired");
     setShowUnpricedOnly(false);
     setUnpricedFromBags(false);
-    if (kind === "reconciliation") {
-      setLogisticsTab("queues");
-    }
+    if (kind === "reconciliation") openInventorySection("queues", { queue: "reconciliation_required" });
   }
 
   function applyUnpricedFilter() {
-    if (desktopWorkspace || showMobileDoctorBag || isAdmin) setStockKind("stock");
+    if (desktopWorkspace || showMobileDoctorBag || canManageOcs) setStockKind("stock");
     setLogisticsTab("stock");
     setSelectedView("all");
     setActiveCategory("All");
@@ -3765,6 +3739,21 @@ function InventoryContent() {
     setSelectedContextDoctorId(String(doctorId));
     setLogisticsTab("stock");
     setSelectedView("all");
+  }
+
+  async function downloadStockIssues() {
+    try {
+      const scope = selectedContextDoctorId ? `?doctorId=${encodeURIComponent(selectedContextDoctorId)}` : "";
+      const { blob, filename } = await api.getBlob(`/inventory/data-quality.csv${scope}`);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename || "inventory-stock-issues.csv";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      toast.error(error.message || "Could not download stock issues.");
+    }
   }
 
   async function downloadAdminStockExcel() {
@@ -4517,11 +4506,15 @@ function InventoryContent() {
     }
   }
 
-  function openInventorySection(tab, { sessionId, newCount } = {}) {
+  function openInventorySection(tab, { sessionId, newCount, shipmentId, queue } = {}) {
     const next = new URLSearchParams(searchParams);
     next.set("tab", tab);
     next.delete("session");
     next.delete("newCount");
+    next.delete("shipment");
+    next.delete("queue");
+    if (queue) next.set("queue", queue);
+    if (shipmentId) next.set("shipment", String(shipmentId));
     if (sessionId) next.set("session", String(sessionId));
     if (newCount) next.set("newCount", "1");
     setLogisticsTab(tab);
@@ -4586,7 +4579,7 @@ function InventoryContent() {
     setUnpricedFromBags(false); setCurrentPage(1);
   }
   function selectStockFolder(value, folder) {
-    if ((desktopWorkspace || showMobileDoctorBag || isAdmin) && value !== "all") {
+    if ((desktopWorkspace || showMobileDoctorBag || canManageOcs) && value !== "all") {
       const folderItems = items.filter(item => String(item.folder_id) === String(value));
       if (folderItems.length) {
         const nextKind = folderItems.every(item => item.item_kind === "service") ? "services" : folderItems.every(item => item.item_kind !== "service") ? "stock" : stockKind;
@@ -4605,7 +4598,6 @@ function InventoryContent() {
           tab={logisticsTab}
           summaries={data?.tab_summaries}
           chaseCounts={chaseCounts}
-          warehouseValue={summary.total_amount_rs || 0}
           filters={{ low: showLowStockOnly, out: showOutOfStockOnly, near: showNearExpiryOnly, missing: showMissingExpiryOnly, expired: showExpiredOnly }}
           onFilter={applyChaseFilter}
           onOpenIncoming={() => setLogisticsTab("shipments")}
@@ -4719,85 +4711,12 @@ function InventoryContent() {
               ) : null}
             </div>
           ) : (
-            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-              {canUseAdminInventory && logisticsTab === "stock" && (isAdmin || canAddCatalogueItem) ? (
-                <>
-                  <div className="hidden gap-2 lg:flex">
-                    {isAdmin ? (
-                    <button
-                      type="button"
-                      onClick={downloadAdminStockExcel}
-                      className="inline-flex min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition hover:border-[#4FB8B3]/50 hover:bg-slate-50"
-                    >
-                      <Download className="size-4 text-[#1f7f7b]" />
-                      Download inventory
-                    </button>
-                    ) : null}
-                    {canAddCatalogueItem ? (
-                    <button
-                      type="button"
-                      onClick={() => setEditor({ item: null })}
-                      className="inline-flex min-h-11 items-center gap-2 rounded-2xl bg-[#4FB8B3] px-4 text-sm font-semibold text-white transition hover:bg-[#3aa6a1] lg:bg-ocs-teal lg:hover:bg-ocs-teal/90"
-                    >
-                      <Plus className="size-4" />
-                      Add catalogue item
-                    </button>
-                    ) : null}
-                  </div>
-                  <div className="relative lg:hidden">
-                    <button
-                      ref={headerActionsButtonRef}
-                      type="button"
-                      aria-haspopup="menu"
-                      aria-expanded={headerActionsOpen}
-                      aria-label="Inventory actions"
-                      onClick={() => setHeaderActionsOpen((open) => !open)}
-                      className="inline-flex min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-800"
-                    >
-                      <Ellipsis className="size-4" />
-                      Actions
-                    </button>
-                    {headerActionsOpen ? (
-                      <div
-                        data-inventory-header-menu="true"
-                        role="menu"
-                        aria-label="Inventory actions"
-                        className="absolute right-0 z-30 mt-2 w-56 rounded-2xl border border-slate-200 bg-white py-1 shadow-lg"
-                      >
-                        {isAdmin ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="flex min-h-11 w-full items-center gap-2 px-3 text-left text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                          onClick={() => {
-                            setHeaderActionsOpen(false);
-                            downloadAdminStockExcel();
-                          }}
-                        >
-                          <Download className="size-4" />
-                          Download inventory
-                        </button>
-                        ) : null}
-                        {canAddCatalogueItem ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="flex min-h-11 w-full items-center gap-2 px-3 text-left text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                          onClick={() => {
-                            setHeaderActionsOpen(false);
-                            setEditor({ item: null });
-                          }}
-                        >
-                          <Plus className="size-4" />
-                          Add catalogue item
-                        </button>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                </>
-              ) : null}
-            </div>
+            canAddCatalogueItem && logisticsTab === "stock" && (
+              <button type="button" onClick={() => setEditor({ item: null })}
+                className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700">
+                <Plus className="size-4" /> Add catalogue item
+              </button>
+            )
           )
         }
       />
@@ -4805,7 +4724,7 @@ function InventoryContent() {
       {desktopWorkspace && canManageOcs ? inventoryNavigation : null}
       {desktopWorkspace && isDoctor ? <nav aria-label="Inventory location" className="flex gap-2">{[{ id: "my", label: "My bag" }, { id: "ocs", label: "OCS depot" }].map(scope => <button key={scope.id} type="button" aria-pressed={doctorContext === scope.id} onClick={() => handleDoctorContextChange(scope.id)} className="inline-flex min-h-11 items-center justify-center rounded-full border border-[#d5e4e1] bg-white px-4 text-sm font-semibold text-[#376168]">{scope.label}</button>)}</nav> : null}
       {desktopWorkspace && isDoctor && stockKind !== "services" ? <InventoryStockHealth scope={scopeLabel} counts={chaseCounts} filters={{ low: showLowStockOnly, out: showOutOfStockOnly, near: showNearExpiryOnly, missing: showMissingExpiryOnly, expired: showExpiredOnly }} onFilter={applyChaseFilter} loading={showScopeLoading} /> : null}
-      {(logisticsTab !== "count" && renderMenuSummaries("hidden lg:block")) || (isDoctor && !desktopWorkspace ? (
+      {(!["stock", "count"].includes(logisticsTab) && renderMenuSummaries("hidden lg:block")) || (isDoctor && !desktopWorkspace ? (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 md:gap-4">
           <SummaryCard
             title="My bag at or below par"
@@ -4859,15 +4778,23 @@ function InventoryContent() {
 
       {canManageOcs && logisticsTab === "queues" ? (
         <Suspense fallback={<LoadingState label="Loading inventory tasks" />}>
-          <OperatorWorkQueuesPanel
-            key={isOperator && desktopWorkspace ? "warehouse" : "all"}
-            workspace={isOperator && desktopWorkspace ? "inventory" : "all"}
-            onOpenShipments={() => setLogisticsTab("shipments")}
-            onOpenCount={(sessionId) => openInventorySection("count", { sessionId })}
-            onOpenNeedsExpiry={() => applyChaseFilter("missing")}
-            needsExpiryCount={chaseCounts.missing}
-            needsExpiryItems={data?.missing_expiry_items || []}
-          />
+          {isOperator && !SUPPLY_QUEUE_IDS.includes(searchParams.get("queue")) ? (
+            showScopeLoading || !data?.warehouse_tasks
+              ? <InventoryScopeLoading failed={scopeLoadFailed} onRetry={() => void load()} />
+              : <WarehouseTasks key={searchParams.get("queue") || "all"} tasks={data.warehouse_tasks}
+                  location={staffLocationHeading} compact={!desktopWorkspace}
+                  queue={WAREHOUSE_QUEUE_IDS.includes(searchParams.get("queue")) ? searchParams.get("queue") : ""}
+                  onOpenExpiry={setBatchOpeningData} />
+          ) : (<>
+            {isOperator && <Link to="/inventory?tab=queues" className="inline-flex min-h-11 items-center text-sm font-semibold text-[#23797f]">All warehouse tasks</Link>}
+            <OperatorWorkQueuesPanel
+              workspace={isOperator ? "supply" : "all"}
+              onOpenShipments={(shipmentId) => openInventorySection("shipments", { shipmentId })}
+              onOpenCount={(sessionId) => openInventorySection("count", { sessionId })}
+              expiryTasks={data?.warehouse_tasks?.expiry || []}
+              onOpenExpiry={setBatchOpeningData}
+            />
+          </>)}
         </Suspense>
       ) : null}
 
@@ -4898,15 +4825,15 @@ function InventoryContent() {
 
       {canManageOcs && logisticsTab === "shipments" ? (
         <Suspense fallback={<LoadingState label="Loading Bulk Delivery" />}>
-          <InventoryCsvImport onImported={() => load(undefined, undefined, { silent: true })} />
+          {!searchParams.get("shipment") && <InventoryCsvImport onImported={() => load(undefined, undefined, { silent: true })} />}
           {renderMenuSummaries("lg:hidden")}
-          <InventoryStagingQueue
+          {showScopeLoading ? <InventoryScopeLoading failed={scopeLoadFailed} onRetry={() => void load()} /> : <InventoryStagingQueue key={searchParams.get("shipment") || "all"}
             rows={data?.staging}
             shipments={data?.shipments}
             incomingShipments={data?.incoming_shipments}
             requestedShipmentId={searchParams.get("shipment") || ""}
             onReleased={() => load(undefined, undefined, { silent: true })}
-          />
+          />}
         </Suspense>
       ) : null}
 
@@ -4930,9 +4857,9 @@ function InventoryContent() {
       {!canManageOcs || logisticsTab === "stock" ? (
       <SectionCard
         className={isOperator ? "pb-3" : undefined}
-        subtitle={(desktopWorkspace || isAdmin) && stockKind === "services" ? `${scopeLabel} · Billing services have no stock quantities or expiry` : undefined}
+        subtitle={(desktopWorkspace || canManageOcs) && stockKind === "services" ? `${scopeLabel} · Billing services have no stock quantities or expiry` : undefined}
         title={
-          (desktopWorkspace || isAdmin) && stockKind === "services" ? "Services" : isDoctor
+          (desktopWorkspace || canManageOcs) && stockKind === "services" ? "Services" : isDoctor
             ? doctorViewIsOcs
               ? "OCS depot"
               : "Bag items"
@@ -4942,10 +4869,7 @@ function InventoryContent() {
         }
       >
         <div className="sticky top-0 z-20 mb-3 space-y-2 border-b border-slate-100 bg-white pb-3">
-
-
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          {desktopWorkspace || isAdmin ? <nav aria-label="Inventory item type" className="flex shrink-0 items-center gap-2">{[{ id: "stock", label: "Physical stock" }, { id: "services", label: "Services" }].map(kind => <button key={kind.id} type="button" aria-pressed={stockKind === kind.id} onClick={() => selectStockKind(kind.id)} className="inline-flex min-h-11 items-center gap-2 rounded-full border border-[#d5e4e1] bg-white px-4 text-sm font-semibold text-[#376168]">{kind.label}<span className="rounded-full bg-[#e6f2ef] px-2 py-0.5 text-xs text-[#376168]">{items.filter(item => kind.id === "services" ? item.item_kind === "service" : item.item_kind !== "service").length}</span></button>)}</nav> : null}
             {isDoctor ? (desktopWorkspace ? null :
               <div className="flex shrink-0 flex-wrap gap-2">
                 <button
@@ -4998,38 +4922,32 @@ function InventoryContent() {
               <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-400 sm:block">/</kbd>
             </label>
           </div>
-          <div className={cx("flex items-center gap-2", stickyInventoryActions ? "lg:hidden" : "md:hidden")}>
-            <FolderCategoryMenu
-              variant="field"
-              ariaLabel="Stock category"
-              value={selectedView || "all"}
-              folders={categoryFolders}
-              counts={folderCounts}
-              totalCount={viewItems.length}
-              onChange={selectStockFolder}
-            />
-            <button
-              type="button"
-              aria-expanded={stockFiltersOpen}
-              onClick={() => setStockFiltersOpen((open) => !open)}
-              className="inline-flex min-h-11 shrink-0 items-center rounded-2xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700"
-            >
-              {canManageOcs ? "Sort & tools" : "Filters"}
-              {showLowStockOnly || showOutOfStockOnly || showNearExpiryOnly || showMissingExpiryOnly || showExpiredOnly || showUnpricedOnly ? " · Active" : ""}
-            </button>
-          </div>
-          <div className={cx("flex-wrap items-center gap-2", stockFiltersOpen ? "flex" : stickyInventoryActions ? "hidden lg:flex" : "hidden md:flex")}>
-            <div className={cx("hidden min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3", stickyInventoryActions ? "lg:flex" : "md:flex")}>
-              <span className="text-xs font-semibold text-slate-500">Category</span>
-              <FolderCategoryMenu
-                ariaLabel="Stock category"
-                value={selectedView || "all"}
-                folders={categoryFolders}
-                counts={folderCounts}
-                totalCount={viewItems.length}
-                onChange={selectStockFolder}
-              />
+          <div className="flex flex-wrap items-center gap-2">
+          {desktopWorkspace || canManageOcs ? <nav aria-label="Inventory item type" className="flex shrink-0 items-center gap-2">{[{ id: "stock", label: "Physical stock" }, { id: "services", label: "Services" }].map(kind => <button key={kind.id} type="button" aria-pressed={stockKind === kind.id} onClick={() => selectStockKind(kind.id)} className="inline-flex min-h-11 items-center gap-2 rounded-full border border-[#d5e4e1] bg-white px-4 text-sm font-semibold text-[#376168]">{kind.label}<span className="rounded-full bg-[#e6f2ef] px-2 py-0.5 text-xs text-[#376168]">{items.filter(item => kind.id === "services" ? item.item_kind === "service" : item.item_kind !== "service").length}</span></button>)}</nav> : null}
+            <div className="min-w-32 max-w-full">
+              <FolderCategoryMenu variant="field" ariaLabel="Stock category" value={selectedView || "all"}
+                folders={categoryFolders} counts={folderCounts} totalCount={viewItems.length} onChange={selectStockFolder} />
             </div>
+            <button type="button" aria-expanded={stockFiltersOpen} aria-controls="inventory-filters"
+              onClick={() => { setStockFiltersOpen(!stockFiltersOpen); setStockReportsOpen(false); }}
+              className="min-h-11 rounded-xl px-3 text-sm font-semibold text-[#23797f]">
+              Filters{showLowStockOnly || showOutOfStockOnly || showNearExpiryOnly || showMissingExpiryOnly || showExpiredOnly || showUnpricedOnly || sortMode !== "name_asc" ? " · Active" : ""}
+            </button>
+            {canManageOcs && (!serviceOnlyView || isAdmin) && <button type="button" aria-expanded={stockReportsOpen} aria-controls="inventory-reports"
+              onClick={() => { setStockReportsOpen(!stockReportsOpen); setStockFiltersOpen(false); }}
+              className="min-h-11 rounded-xl px-3 text-sm font-semibold text-slate-600">Reports</button>}
+            {search || (selectedView && selectedView !== "all") || showLowStockOnly || showOutOfStockOnly || showNearExpiryOnly || showMissingExpiryOnly || showExpiredOnly || showUnpricedOnly ? (
+              <button
+                type="button"
+                onClick={clearStockFilters}
+                className="min-h-11 rounded-xl px-2 text-xs font-semibold text-[#1f7f7b] hover:bg-teal-50"
+              >
+                Clear filters
+              </button>
+            ) : null}
+          </div>
+          {stockFiltersOpen && <div id="inventory-filters" className="flex flex-wrap items-center gap-2">
+            {canManageOcs && !serviceOnlyView && renderMenuSummaries("w-full")}
             {!canManageOcs && !desktopWorkspace ? <button
               type="button"
               onClick={() => applyChaseFilter("low")}
@@ -5071,38 +4989,6 @@ function InventoryContent() {
             >
               Expired stock ({chaseCounts.expired})
             </button> : null}
-            {chaseCounts.reconciliation > 0 ? (
-              <button
-                type="button"
-                onClick={() => setLogisticsTab("queues")}
-                className="min-h-11 rounded-2xl border border-amber-200 bg-amber-50 px-3 text-xs font-semibold text-amber-900"
-              >
-                Reconciliation required ({chaseCounts.reconciliation})
-              </button>
-            ) : null}
-            {canManageOcs && !(desktopWorkspace && serviceOnlyView) ? (
-              <button
-                type="button"
-                onClick={() => {
-                  const token = window.localStorage.getItem("ocs_medecins_auth_token");
-                  void fetch(`/api/inventory/data-quality.csv${selectedContextDoctorId ? `?doctorId=${encodeURIComponent(selectedContextDoctorId)}` : ""}`, {
-                    credentials: "include",
-                    headers: token ? { Authorization: `Bearer ${token}` } : {},
-                  }).then(async (response) => {
-                    const blob = await response.blob();
-                    const url = URL.createObjectURL(blob);
-                    const link = document.createElement("a");
-                    link.href = url;
-                    link.download = "inventory-stock-issues.csv";
-                    link.click();
-                    URL.revokeObjectURL(url);
-                  });
-                }}
-                className="min-h-11 rounded-xl px-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-              >
-                Export issues
-              </button>
-            ) : null}
             {isAdmin ? (
               <button
                 type="button"
@@ -5115,9 +5001,9 @@ function InventoryContent() {
                 Unpriced
               </button>
             ) : null}
-            <select value={sortMode} onChange={(event) => setSortMode(event.target.value)} className="min-h-11 rounded-2xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700">
+            <select aria-label="Sort stock items" value={sortMode} onChange={(event) => setSortMode(event.target.value)} className="min-h-11 rounded-2xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700">
               <option value="name_asc">Sort: Name (A–Z)</option>
-              {desktopWorkspace && serviceOnlyView ? <><option value="price_asc">Sort: Price (Lowest)</option><option value="price_desc">Sort: Price (Highest)</option></> : <><option value="expiry_asc">Sort: Expiry (Soonest)</option><option value="qty_asc">Sort: Qty (Lowest)</option><option value="qty_desc">Sort: Qty (Highest)</option></>}
+              {serviceOnlyView ? <><option value="price_asc">Sort: Price (Lowest)</option><option value="price_desc">Sort: Price (Highest)</option></> : <><option value="expiry_asc">Sort: Expiry (Soonest)</option><option value="qty_asc">Sort: Qty (Lowest)</option><option value="qty_desc">Sort: Qty (Highest)</option></>}
             </select>
             <span className="text-xs font-medium text-slate-500" aria-live="polite">
               Showing {sortedItems.length} of {viewItems.length}
@@ -5125,19 +5011,15 @@ function InventoryContent() {
             <span className="w-28 shrink-0 whitespace-nowrap text-xs text-slate-500" role="status" aria-live="polite">
               {showRefreshStatus && !showScopeLoading ? "Updating stock…" : ""}
             </span>
-            {search || (selectedView && selectedView !== "all") || showLowStockOnly || showOutOfStockOnly || showNearExpiryOnly || showMissingExpiryOnly || showExpiredOnly || showUnpricedOnly ? (
-              <button
-                type="button"
-                onClick={clearStockFilters}
-                className="min-h-11 rounded-xl px-2 text-xs font-semibold text-[#1f7f7b] hover:bg-teal-50"
-              >
-                Clear filters
-              </button>
-            ) : null}
-          </div>
-        </div>
 
-        {renderMenuSummaries("mb-3 lg:hidden")}
+          </div>}
+          {canManageOcs && stockReportsOpen && (!serviceOnlyView || isAdmin) && <div id="inventory-reports">
+            {showScopeLoading ? <InventoryScopeLoading failed={scopeLoadFailed} onRetry={() => void load()} /> :
+              <StockReports stock={data?.tab_summaries?.stock} warehouseValue={summary.total_amount_rs}
+                services={serviceOnlyView} onExportIssues={downloadStockIssues}
+                onDownloadInventory={isAdmin ? downloadAdminStockExcel : undefined} />}
+          </div>}
+        </div>
 
         {showScopeLoading ? (
           <InventoryScopeLoading failed={scopeLoadFailed} onRetry={() => void load()} />
@@ -5352,9 +5234,9 @@ function InventoryContent() {
           </>
         ) : (
           <EmptyState
-            title={(desktopWorkspace || isAdmin) && stockKind === "services" ? "No services found" : "No stock items found"}
+            title={(desktopWorkspace || canManageOcs) && stockKind === "services" ? "No services found" : "No stock items found"}
             description={
-              (desktopWorkspace || isAdmin) && stockKind === "services"
+              (desktopWorkspace || canManageOcs) && stockKind === "services"
                 ? "Try another category or search term to find a billing service."
                 : canManageOcs && contextIsOcs
                 ? "Add stock in Consumable or pick another category when adding a new item."

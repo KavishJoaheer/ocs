@@ -211,6 +211,9 @@ export default function StocktakeEntry({ session, setSession, isMobile, location
       className={`${field} ${singleItem ? "w-full" : "w-28 text-right"}`} />;
   }
 
+  const searchField = <label className="block text-sm font-medium text-slate-700">Find an item
+        <input className={`${field} mt-1 w-full`} type="search" value={search} onChange={(e) => { setSearch(e.target.value); select(null); }} /></label>;
+
   return <fieldset ref={root} disabled={busy} aria-busy={busy} className="min-w-0 space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><p className="text-xs font-semibold text-slate-500">{location} · Count #{session.id}</p>
@@ -220,6 +223,13 @@ export default function StocktakeEntry({ session, setSession, isMobile, location
         <details className="relative">
           <summary className="cursor-pointer rounded-xl px-3 py-3 text-sm font-semibold text-slate-600">Count options</summary>
           <div className="absolute right-0 z-10 grid w-48 gap-1 rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+            {!isMobile && !review && <button type="button" className={secondary}
+              onClick={(event) => {
+                const menu = event.currentTarget.closest("details");
+                menu.open = false;
+                menu.querySelector("summary")?.focus();
+                setListView((value) => !value);
+              }}>{listView ? "One item at a time" : "Show as list"}</button>}
             <button type="button" className={secondary} onClick={() => leave({})}>Save &amp; close</button>
             <button type="button" className="min-h-11 text-sm text-rose-700" onClick={onCancel}>Cancel count</button>
           </div>
@@ -255,10 +265,9 @@ export default function StocktakeEntry({ session, setSession, isMobile, location
         })}>Back to counting</button></div>
     </> : <>
       <p className="text-sm text-slate-600">{conflicts.length ? "Stock moved. Count these items again." : `${savedCount} of ${rows.length} counted`}</p>
-      <label className="block text-sm font-medium text-slate-700">Find an item
-        <input className={`${field} mt-1 w-full`} type="search" value={search} onChange={(e) => { setSearch(e.target.value); select(null); }} /></label>
+      {!singleItem && searchField}
       {!visible.length ? <p>No matching items.</p> : singleItem ? <div className="max-w-xl space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
-        <p className="text-lg font-semibold text-slate-900">{current.item_name}</p>
+        <p className="text-2xl font-semibold text-slate-900">{current.item_name}</p>
         <label className="block space-y-1 text-sm text-slate-700"><span>Shelf quantity{current.unit && ` (${current.unit})`}</span>{quantityInput(current)}</label>
         <div className="flex flex-wrap gap-2"><button type="button" className={primary} disabled={draftValue(current) === ""} onClick={() => perform(() => saveAndNext(current))}>Save &amp; next</button>
           {visible.length > 1 && <button type="button" className={secondary} onClick={() => skip(current)}>Skip for now</button>}</div>
@@ -266,10 +275,9 @@ export default function StocktakeEntry({ session, setSession, isMobile, location
         <thead className="bg-slate-50 text-left"><tr><th className="p-2">Item</th><th className="p-2">Unit</th><th className="p-2 text-right">Shelf quantity</th></tr></thead>
         <tbody>{visible.map((line) => <tr key={line.id} className="border-b border-slate-100"><td className="p-2 font-medium">{line.item_name}</td><td className="p-2">{line.unit}</td><td className="p-2 text-right">{quantityInput(line)}</td></tr>)}</tbody>
       </table><p className="mt-2 text-xs text-slate-600">Press Enter to save and move to the next item.</p></div>}
+      {singleItem && searchField}
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" className={singleItem ? secondary : primary} disabled={!savedCount && !Object.keys(drafts).length} onClick={() => perform(openReview)}>Review count</button>
-        {!isMobile && <button type="button" className="min-h-11 px-2 text-sm font-semibold text-[#23797f]"
-          onClick={() => setListView((value) => !value)}>{listView ? "One item at a time" : "Show as list"}</button>}
       </div>
     </>}
     {busy && <p role="status" className="text-sm text-slate-600">Saving…</p>}

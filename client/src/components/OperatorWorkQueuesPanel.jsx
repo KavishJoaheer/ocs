@@ -19,7 +19,7 @@ import Modal from "./Modal.jsx";
 import SupplyRequestDetailDrawer from "./SupplyRequestDetailDrawer.jsx";
 import SupplyRequestHistoryFilters, { EMPTY_HISTORY_FILTERS } from "./SupplyRequestHistoryFilters.jsx";
 import { useIsMobile } from "../hooks/useIsMobile.js";
-import { displayOperatorQueue, SUPPLY_QUEUE_IDS, supplyRequestsToPrepare, WAREHOUSE_QUEUE_IDS } from "../lib/operatorQueues.js";
+import { displayOperatorQueue, SUPPLY_QUEUE_IDS, supplyRequestsToPrepare } from "../lib/operatorQueues.js";
 import "./supply-requests/supplyWorkspace.css";
 
 const QUEUE_DEFS = [
@@ -43,14 +43,13 @@ const QUEUE_PRIORITY = [
 const SUPPLY_CORE_QUEUES = ["to_prepare", "awaiting_collection", "history"];
 
 function queuesForWorkspace(workspace) {
-  if (workspace === "inventory") return QUEUE_DEFS.filter(queue => WAREHOUSE_QUEUE_IDS.includes(queue.id));
   if (workspace === "supply") return QUEUE_DEFS.filter(queue => SUPPLY_QUEUE_IDS.includes(queue.id));
   return QUEUE_DEFS;
 }
 
 function highestPriorityNonEmpty(counts, workspace) {
-  const allowed = workspace === "inventory" ? WAREHOUSE_QUEUE_IDS : workspace === "supply" ? SUPPLY_QUEUE_IDS : QUEUE_PRIORITY;
-  return QUEUE_PRIORITY.find(id => allowed.includes(id) && Number(counts[id] || 0) > 0) || (workspace === "inventory" ? "incoming_shipments" : "to_prepare");
+  const allowed = workspace === "supply" ? SUPPLY_QUEUE_IDS : QUEUE_PRIORITY;
+  return QUEUE_PRIORITY.find(id => allowed.includes(id) && Number(counts[id] || 0) > 0) || "to_prepare";
 }
 
 function waitingLabel(value) {
@@ -64,11 +63,11 @@ export default function OperatorWorkQueuesPanel({
   workspace = "all",
   onOpenShipments,
   onOpenCount,
-  onOpenNeedsExpiry,
-  needsExpiryCount = 0,
-  needsExpiryItems = [],
+  onOpenExpiry,
+  expiryTasks = [],
 }) {
   const { user } = useAuth();
+  const needsExpiryCount = expiryTasks.length;
   const desktopWorkspace = !useIsMobile(1024);
   const [queueSearch, setQueueSearch] = useState("");
   const [searchParams, setSearchParams] = useSearchParams();
@@ -76,7 +75,7 @@ export default function OperatorWorkQueuesPanel({
   const requestedQueue = displayOperatorQueue(searchParams.get("queue"));
   const urlQueue = queueDefs.some(queue => queue.id === requestedQueue) ? requestedQueue : null;
   const [queues, setQueues] = useState(null);
-  const [active, setActive] = useState(urlQueue || (workspace === "inventory" ? "incoming_shipments" : "to_prepare"));
+  const [active, setActive] = useState(urlQueue || "to_prepare");
   const queueTouchedRef = useRef(Boolean(urlQueue));
   const [loading, setLoading] = useState(false);
   const [fulfilmentRequest, setFulfilmentRequest] = useState(null);
@@ -186,23 +185,21 @@ export default function OperatorWorkQueuesPanel({
     to_prepare: toPrepare.length,
     needs_expiry: Number(needsExpiryCount || 0),
   };
-  const waitingTotal = workspace === "inventory"
-    ? WAREHOUSE_QUEUE_IDS.reduce((total, id) => total + Number(counts[id] || 0), 0)
-    : Number(counts.unique_requests ?? 0);
+  const waitingTotal = Number(counts.unique_requests ?? 0);
   const rows = useMemo(() => {
     if (active === "history") return history.requests;
     if (active === "to_prepare") return toPrepare;
-    if (active === "needs_expiry") return Array.isArray(needsExpiryItems) ? needsExpiryItems : [];
+    if (active === "needs_expiry") return expiryTasks;
     if (!queues) return [];
     return queues[active] || [];
-  }, [queues, active, history.requests, needsExpiryItems, toPrepare]);
+  }, [queues, active, history.requests, expiryTasks, toPrepare]);
   const searchQueue = desktopWorkspace && queueDefs.find(queue => queue.id === active)?.kind == null;
   const visibleRows = searchQueue && queueSearch.trim() ? rows.filter(row => {
     const needle = queueSearch.trim().replace(/^#/, "").toLowerCase();
     if (/^#?\d+$/.test(queueSearch.trim())) return Number(row.id) === Number(needle);
     return String(row.id).includes(needle) || String(row.doctor_name || "").toLowerCase().includes(needle) || String(row.item_search_text || "").toLowerCase().includes(needle);
   }) : rows;
-  const coreQueues = workspace === "inventory" ? WAREHOUSE_QUEUE_IDS : SUPPLY_CORE_QUEUES;
+  const coreQueues = SUPPLY_CORE_QUEUES;
   const displayedQueues = [
     ...coreQueues.map(id => queueDefs.find(queue => queue.id === id)),
     ...queueDefs.filter(queue => !coreQueues.includes(queue.id) && (Number(counts[queue.key] || 0) > 0 || active === queue.id)),
@@ -279,8 +276,8 @@ export default function OperatorWorkQueuesPanel({
   return (
     <>
       <SectionCard
-        title={workspace === "inventory" ? "Warehouse tasks" : "Work queues"}
-        subtitle={workspace === "inventory" ? "Receive deliveries, review stock counts and add missing expiry dates." : workspace === "all" ? "Accept, pick and dispatch supply requests without browsing the full catalogue." : undefined}
+        title="Work queues"
+        subtitle={workspace === "all" ? "Accept, pick and dispatch supply requests without browsing the full catalogue." : undefined}
         actions={
           <span className="inline-flex min-h-11 items-center gap-1.5 rounded-2xl bg-[#2d8f98]/10 px-3 py-1.5 text-xs font-bold text-[#2d8f98]">
             {waitingTotal} waiting
@@ -320,7 +317,7 @@ export default function OperatorWorkQueuesPanel({
 
         {searchQueue ? <div className="mb-4 flex items-center justify-between gap-3"><label className="flex-1"><span className="sr-only">Search current supply queue</span><input aria-label="Search current supply queue" placeholder="Find doctor, request number or item" value={queueSearch} onChange={event => setQueueSearch(event.target.value)} className="min-h-11 w-full max-w-md rounded-full border border-[#d5e4e1] bg-white px-4 text-sm text-[#173f4a]" /></label><span className="text-xs text-[#5b7379]">{visibleRows.length} of {rows.length} requests</span>{queueSearch ? <button type="button" onClick={() => setQueueSearch("")} className="min-h-11 rounded-full border border-[#d5e4e1] px-4 text-sm text-[#376168]">Clear search</button> : null}</div> : null}
 
-        {workspace !== "inventory" && Number(counts.reconciliation_required || counts.fulfilment_linkage_required || 0) > 0 ? (
+        {Number(counts.reconciliation_required || counts.fulfilment_linkage_required || 0) > 0 ? (
           <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
             {counts.reconciliation_required || counts.fulfilment_linkage_required} request
             {(counts.reconciliation_required || counts.fulfilment_linkage_required) === 1 ? "" : "s"} need
@@ -341,14 +338,13 @@ export default function OperatorWorkQueuesPanel({
                 : "Nothing is waiting."}
           </p>
         ) : active === "incoming_shipments" ? (
-          <button
-            type="button"
-            onClick={() => onOpenShipments?.()}
-            className="w-full rounded-2xl border border-slate-200 px-4 py-3 text-left text-sm font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <Package className="mr-2 inline size-4 text-[#2d8f98]" />
-            Open {rows.length} in Bulk Delivery
-          </button>
+          <div className="space-y-2">{rows.map((delivery) => (
+            <button key={delivery.id} type="button" onClick={() => onOpenShipments?.(delivery.id)}
+              className="flex min-h-11 w-full items-center gap-2 rounded-xl border border-slate-200 p-3 text-left text-sm">
+              <Package className="size-4 text-[#23797f]" />
+              Receive delivery #{delivery.id} · {delivery.supplier || delivery.delivery_note}
+            </button>
+          ))}</div>
         ) : active === "count_variances" ? (
           <div className="space-y-2">
             {rows.map((session) => (
@@ -369,27 +365,13 @@ export default function OperatorWorkQueuesPanel({
             ))}
           </div>
         ) : active === "needs_expiry" ? (
-          <div className="space-y-2">
-            <button
-              type="button"
-              onClick={() => onOpenNeedsExpiry?.()}
-              className="w-full rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-left text-sm font-semibold text-amber-950 hover:bg-amber-100"
-            >
-              <TimerReset className="mr-2 inline size-4 text-amber-700" />
-              Open stock and add expiry for {rows.length} product{rows.length === 1 ? "" : "s"}
+          <div className="space-y-2">{rows.map((task) => (
+            <button key={`${task.item.id}-${task.batch?.id || "opening"}`} type="button"
+              onClick={() => onOpenExpiry?.(task)}
+              className="min-h-11 w-full rounded-xl border border-slate-200 p-3 text-left text-sm">
+              Add expiry · {task.item.item_name} · {task.batch ? `Batch #${task.batch.id}` : "Opening stock"}
             </button>
-            {rows.slice(0, 8).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onOpenNeedsExpiry?.()}
-                className="flex w-full items-center justify-between gap-3 rounded-2xl border border-slate-200 px-4 py-3 text-left text-sm text-slate-700 hover:bg-slate-50"
-              >
-                <span className="min-w-0 truncate font-semibold">{item.item_name}</span>
-                <span className="shrink-0 tabular-nums text-slate-500">{Number(item.on_hand_quantity ?? item.quantity ?? 0)} on hand</span>
-              </button>
-            ))}
-          </div>
+          ))}</div>
         ) : active === "history" ? (
           <div className="space-y-3">
             <SupplyRequestHistoryFilters

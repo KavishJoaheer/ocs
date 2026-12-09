@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import SectionCard from "./SectionCard.jsx";
@@ -56,18 +57,19 @@ function InventoryStagingQueue({ rows = [], shipments = [], incomingShipments, o
   const [releasing, setReleasing] = useState(false);
 
   const matchingDeliveries = useMemo(() => {
+    if (requestedShipmentId) return grouped.filter((shipment) => String(shipment.id) === String(requestedShipmentId));
     const query = deliverySearch.trim().toLowerCase();
     if (!query) return grouped;
     return grouped.filter((shipment) => [
       shipment.supplier, shipment.delivery_note, shipment.id,
       ...(shipment.lines || []).map((line) => line.item_name),
     ].some((value) => String(value || "").toLowerCase().includes(query)));
-  }, [grouped, deliverySearch]);
+  }, [grouped, deliverySearch, requestedShipmentId]);
   const readyDeliveries = matchingDeliveries.filter((shipment) => (shipment.lines || []).some((line) => line.status === "pending" && !(line.validation_errors || []).length));
   const needsReviewDeliveries = matchingDeliveries.filter((shipment) => !readyDeliveries.includes(shipment));
   const openShipment = matchingDeliveries.find((row) => String(row.id) === String(openId)) || matchingDeliveries[0] || null;
   const shipmentKey = String(openShipment?.id || "");
-  const [syncedShipmentKey, setSyncedShipmentKey] = useState(shipmentKey);
+  const [syncedShipmentKey, setSyncedShipmentKey] = useState(null);
 
   if (syncedShipmentKey !== shipmentKey) {
     setSyncedShipmentKey(shipmentKey);
@@ -171,7 +173,8 @@ function InventoryStagingQueue({ rows = [], shipments = [], incomingShipments, o
 
   return (
     <SectionCard
-      title="Add to the shelf"
+      title={requestedShipmentId ? `Receive delivery #${requestedShipmentId}` : "Add to the shelf"}
+      actions={requestedShipmentId && <Link to="/inventory?tab=shipments" className="min-h-11 py-2 text-sm font-semibold text-[#23797f]">All deliveries</Link>}
       subtitle="These deliveries are saved. Add to stock when the goods are on the shelf."
     >
       {requestedShipmentId && !grouped.some((row) => String(row.id) === String(requestedShipmentId)) ? (
@@ -189,7 +192,7 @@ function InventoryStagingQueue({ rows = [], shipments = [], incomingShipments, o
       ) : null}
       {grouped.length ? (
         <div className="space-y-4">
-          {grouped.length > 1 ? (
+          {!requestedShipmentId && grouped.length > 1 ? (
             <div className="space-y-3">
               <label className="block space-y-1">
                 <span className="text-sm font-semibold text-slate-700">Find a delivery</span>
@@ -309,7 +312,7 @@ function InventoryStagingQueue({ rows = [], shipments = [], incomingShipments, o
         <p className="text-sm text-slate-500">No deliveries waiting. Save a delivery above, then add it to stock.</p>
       )}
 
-      {history.length ? (
+      {!requestedShipmentId && history.length ? (
         <details className="mt-6 border-t border-slate-100 pt-4">
           <summary className="cursor-pointer text-sm font-semibold text-slate-600">Earlier deliveries</summary>
           <ul className="mt-2 space-y-1 text-sm text-slate-600">

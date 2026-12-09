@@ -554,6 +554,8 @@ test.describe("Inventory workflow", () => {
       }
       if (width === 1440) {
         await page.getByRole("tab", { name: "Stock", exact: true }).click();
+        await expect(page.getByRole("button", { name: /^Low stock:/i })).toBeHidden();
+        await page.getByRole("button", { name: "Filters", exact: true }).click();
         await expect(page.getByRole("button", { name: /^Low stock:/i })).toBeVisible();
         await expect(page.getByRole("button", { name: /^Expired:/i })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Data issues requiring action" })).toHaveCount(0);
@@ -656,6 +658,7 @@ test.describe("Inventory workflow", () => {
     await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
     await expect(page.getByRole("button", { name: "New stock count" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Review count" })).toBeDisabled();
+    await page.getByText("Count options", { exact: true }).click();
     await page.getByRole("button", { name: "Show as list" }).click();
     const countedRow = page.locator("tr", { hasText: countedItem.item_name });
     await countedRow.getByRole("textbox").fill("3");
@@ -796,6 +799,51 @@ test.describe("Inventory workflow", () => {
     await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
     const result = await apiJson(await request.get(`${API_BASE}/inventory/stocktake/sessions/${session.id}`, { headers }));
     expect(result.session.items.find((line) => line.inventory_id === b.id).live_quantity).toBe(11);
+  });
+
+  test("warehouse tasks open the exact count, delivery and missing-expiry batch", async ({ request, page }) => {
+    const admin = await login(request, "shravan.joaheer");
+    const operator = await login(request, "operator01");
+    const headers = { Authorization: `Bearer ${operator.token}` };
+    const item = await createStockedItem(request, {
+      adminToken: admin.token, operatorToken: operator.token,
+      name: `E2E Warehouse Task ${Date.now()}`, quantity: 4, expiryDate: null,
+    });
+    const created = await startStocktakeSession(request, operator.token, { itemIds: [item.id] });
+    expect(created.ok(), await created.text()).toBeTruthy();
+    const { session } = await created.json();
+    const imported = await request.post(`${API_BASE}/inventory/staging/import-csv`, { headers, data: {
+      csv_text: `folder,item_name,quantity,cost_price,expiry_date\n${item.folder_name},${item.item_name},3,5,2029-06-01`,
+      supplier: "Task supplier", received_date: "2026-01-10",
+      delivery_note: `TASK-${Date.now()}`, operation_id: `task-${Date.now()}`,
+    } });
+    expect(imported.ok(), await imported.text()).toBeTruthy();
+    const { shipment } = await imported.json();
+    const tasksResponse = await request.get(`${API_BASE}/inventory?view=queues`, { headers });
+    expect(tasksResponse.ok(), await tasksResponse.text()).toBeTruthy();
+    const { warehouse_tasks: tasks } = await tasksResponse.json();
+    const expiry = tasks.expiry.find((task) => task.item.id === item.id);
+    expect(expiry?.batch?.id).toBeTruthy();
+
+    await injectStaffSession(page, operator.token);
+    await page.setViewportSize({ width: 390, height: 844 });
+    async function openTask(locator) {
+      await page.goto(`${STAFF_BASE}/inventory?tab=queues`);
+      await expect(page.getByRole("heading", { name: "Warehouse tasks" })).toBeVisible();
+      const more = page.getByRole("button", { name: /Show more tasks/ });
+      while (!(await locator.count()) && await more.isVisible()) await more.click();
+      await locator.click();
+    }
+    await openTask(page.locator(`a[href="/inventory?tab=count&session=${session.id}"]`));
+    await expect(page.getByRole("textbox", { name: `Shelf quantity for ${item.item_name}` })).toBeVisible();
+    await openTask(page.locator(`a[href="/inventory?tab=shipments&shipment=${shipment.id}"]`));
+    await expect(page.getByRole("heading", { name: `Receive delivery #${shipment.id}` })).toBeVisible();
+    await expect(page.getByText(item.item_name, { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("link", { name: "All deliveries" })).toBeVisible();
+    await openTask(page.getByRole("button", { name: `Add expiry · ${item.item_name}`, exact: false }));
+    const dialog = page.getByRole("dialog", { name: "Add expiry / cost" });
+    await expect(dialog).toContainText(`Batch #${expiry.batch.id}`);
+    await expect(dialog.getByRole("button", { name: "Save batch details" })).toBeDisabled();
   });
 
   test("a count shows an incoming shipment instead of a second lot", async ({ request, page }) => {
@@ -1396,6 +1444,7 @@ test.describe("Inventory workflow", () => {
     await page.getByLabel("Stock location").selectOption(String(doctor.id));
     await expect(page.getByRole("heading", { level: 1, name: new RegExp(`${doctor.full_name}'s bag`, "i") })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByText("My Stock")).toHaveCount(0);
+    await page.getByRole("button", { name: "Reports", exact: true }).click();
     await expect(page.getByText(/Bag low stock|Bag value/i).first()).toBeVisible();
     const missingCard = page.getByRole("button", { name: /Bag missing expiry/i });
     const missingFilter = page.getByRole("button", { name: /Missing expiry \(/ });
@@ -1430,6 +1479,7 @@ test.describe("Inventory workflow", () => {
     await injectStaffSession(page, admin.token);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
+    await page.getByRole("button", { name: "Reports", exact: true }).click();
     await expect(page.getByText("Incomplete").first()).toBeVisible({ timeout: 20_000 });
     await expect(page.getByText("Warehouse value").filter({ visible: true })).toBeVisible();
   });
@@ -1928,6 +1978,7 @@ test.describe("Inventory workflow", () => {
     await location.selectOption({ label: "Consumable" });
     await page.getByRole("button", { name: "Continue count" }).click();
     await expect(page).toHaveURL(sessionUrl);
+    await page.getByText("Count options", { exact: true }).click();
     await page.getByRole("button", { name: "Show as list" }).click();
     await expect(page.getByRole("textbox", { name: itemLabel, exact: true })).toHaveValue("0");
     await page.getByText("Count options", { exact: true }).click();
@@ -2042,6 +2093,7 @@ test.describe("Inventory workflow", () => {
       await page.setViewportSize({ width, height: 720 });
       await page.goto(`${STAFF_BASE}/inventory`);
       await page.getByRole("combobox", { name: "Inventory section" }).selectOption("queues");
+      await page.getByRole("link", { name: "Supply requests", exact: true }).click();
       const last = page.getByRole("button", { name: /History/i });
       await last.scrollIntoViewIfNeeded();
       const box = await last.boundingBox();

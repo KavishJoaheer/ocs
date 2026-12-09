@@ -2135,7 +2135,7 @@ function getStocktakeSession(id, options) {
   return serializeStocktakeSession(session, options);
 }
 
-function listStocktakeSessions() {
+function listStocktakeSessions({ includeHistory = true } = {}) {
   return db
     .prepare(`
       SELECT
@@ -2166,12 +2166,12 @@ function listStocktakeSessions() {
          OR s.id IN (
            SELECT recent.id FROM inventory_stocktake_sessions recent
            WHERE recent.status NOT IN ('draft', 'in_progress', 'recount_required', 'submitted', 'approved')
-           ORDER BY recent.created_at DESC, recent.id DESC LIMIT 100
+           ORDER BY recent.created_at DESC, recent.id DESC LIMIT ?
          )
       ORDER BY CASE WHEN s.status IN ('draft', 'in_progress', 'recount_required', 'submitted', 'approved')
                     THEN 0 ELSE 1 END, s.created_at DESC, s.id DESC
     `)
-    .all()
+    .all(includeHistory ? 100 : 0)
     .map((row) => ({
       ...row,
       folder_name: row.owner_doctor_id
