@@ -80,6 +80,7 @@ export default function SupplyRequestDetailDrawer({
   const [followUpNote, setFollowUpNote] = useState('');
   const [takeOwnership, setTakeOwnership] = useState(false);
   const [savingFollowUp, setSavingFollowUp] = useState(false);
+  const [savingDispatch, setSavingDispatch] = useState(false);
   const [pickupDate, setPickupDate] = useState("");
   const [savingPickupPlan, setSavingPickupPlan] = useState(false);
   const [receipt, setReceipt] = useState(null);
@@ -198,6 +199,20 @@ export default function SupplyRequestDetailDrawer({
     if (!printed) toast.error("Unable to open print preview.");
   }
 
+  async function recordPreCountDispatch() {
+    setSavingDispatch(true);
+    try {
+      const result = await api.post(`/restock-requests/${request.id}/pre-count-dispatch`, { confirm: true });
+      setRequest(result.request);
+      notifySupplyRequestsUpdated();
+      toast.success("Historical dispatch recorded in Dr Davish’s bag.");
+    } catch (err) {
+      toast.error(err.message || "Could not record the historical dispatch.");
+    } finally {
+      setSavingDispatch(false);
+    }
+  }
+
   async function updatePickupPlan(returnToPreparation = false) {
     if (savingPickupPlan || (!pickupDate && !returnToPreparation)) return;
     setSavingPickupPlan(true);
@@ -249,6 +264,30 @@ export default function SupplyRequestDetailDrawer({
               </span>
             </div>
 
+            {role === "admin" && request.id === 42 && status === "pending" && request.doctor_name === "Davish Balgobin" && (
+              <section className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                <h3 className="text-sm font-semibold">Dispatch before warehouse count #32</h3>
+                <p className="text-sm">Credit the 25 confirmed items to Dr Davish’s bag and close this request. Count #32 already includes the dispatch. The received units will be held for batch verification.</p>
+                <button type="button" onClick={recordPreCountDispatch} disabled={savingDispatch} className="min-h-11 rounded-xl bg-ocs-teal px-4 text-sm font-semibold text-white disabled:opacity-50">
+                  {savingDispatch ? "Recording…" : "Record historical bag receipt"}
+                </button>
+              </section>
+            )}
+            {request.pre_count_dispatch && (
+              <section className="space-y-2 rounded-xl border border-teal-200 p-3">
+                <h3 className="text-sm font-semibold">Dispatched before warehouse count #32</h3>
+                <p className="text-sm">All 25 lines were credited to Dr Davish’s bag. Warehouse quantities were verified at posting. The received units were placed on hold for batch verification.</p>
+                <details>
+                  <summary className="cursor-pointer py-2 text-sm font-semibold">View verified balances</summary>
+                  <table className="w-full text-left text-sm">
+                    <thead><tr><th>Item</th><th>Received</th><th>Bag before → after</th><th>Warehouse before → after</th></tr></thead>
+                    <tbody>{request.events?.find(event => event.event_type === "pre_count_dispatch")?.metadata?.balances?.map(line => (
+                      <tr key={line.item_name}><td>{line.item_name}</td><td>{line.quantity}</td><td>{line.bag_before} → {line.bag_after}</td><td>{line.warehouse_before} → {line.warehouse_after}</td></tr>
+                    ))}</tbody>
+                  </table>
+                </details>
+              </section>
+            )}
             <LegacyReconciliationNotice request={request} />
             {supplyRequestOverdueDays(request) > 0 && <p className="rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900">Collection date is {supplyRequestOverdueDays(request)} days overdue. This request is still open. Check preparation or collection with the responsible team member and record the next action.</p>}
             {['pending', 'accepted', 'ready'].includes(status) && ['admin', 'operator'].includes(role) && <details className="rounded-xl border border-slate-200 p-3">
@@ -372,7 +411,7 @@ export default function SupplyRequestDetailDrawer({
                 ) : null}
                 {request.completed_at ? (
                   <p>
-                    Collected / dispatched by {actorLabel(request.completed_by_name, { expected: true }) || LEGACY_ACTOR} ·{" "}
+                    {request.pre_count_dispatch ? "Historical dispatch recorded by" : "Collected / dispatched by"} {actorLabel(request.completed_by_name, { expected: true }) || LEGACY_ACTOR} ·{" "}
                     {formatSupplyRequestTimestamp(request.completed_at)}
                   </p>
                 ) : null}

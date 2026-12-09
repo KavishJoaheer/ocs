@@ -7,12 +7,13 @@ export default function TransferReceiptModal({ open, receipt, onClose, onPrint }
     <Modal
       open={open}
       onClose={onClose}
-      title="Stock transfer receipt"
+      title={receipt.historical_dispatch_note ? receipt.title : "Stock transfer receipt"}
       description="Formatted transfer note for this inventory movement."
       size="lg"
     >
       <div className="space-y-4 rounded-3xl border border-slate-200 bg-slate-50 p-4">
         <p className="text-sm font-semibold text-slate-900">Transaction ID: {receipt.transaction_id}</p>
+        {receipt.historical_dispatch_note && <p className="text-sm">{receipt.historical_dispatch_note}</p>}
         <p className="text-xs text-slate-600">
           Issued by {receipt.issued_by_name || "Actor unavailable"} · Received by{" "}
           {receipt.received_by_name || "Actor unavailable"}

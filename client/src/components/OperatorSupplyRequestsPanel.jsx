@@ -55,7 +55,7 @@ function HistoryRequestProgress({ request, role }) {
       {request.ready_by_name ? <div>Prepared by {request.ready_by_name}</div> : null}
       {request.completed_at ? (
         <div>
-          {role === "operator" ? "Dispatched" : "Completed"} {formatSupplyRequestTimestamp(request.completed_at)}
+          {request.pre_count_dispatch ? "Historical dispatch recorded" : role === "operator" ? "Dispatched" : "Completed"} {formatSupplyRequestTimestamp(request.completed_at)}
         </div>
       ) : null}
       {request.cancelled_at ? (

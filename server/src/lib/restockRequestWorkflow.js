@@ -103,6 +103,7 @@ function snapshotItems(items = []) {
 }
 
 const EVENT_LABELS = {
+  pre_count_dispatch: "Pre-count dispatch recorded",
   request_created: "Request submitted",
   pending_request_edited: "Request edited",
   request_accepted: "Request accepted",

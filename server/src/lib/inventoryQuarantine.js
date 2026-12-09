@@ -7,6 +7,22 @@ const { publishInventoryChange } = require("./inventoryRealtime");
 const { getTodayLocal } = require("./utils");
 const BASELINE_HOLD_REASON = "Warehouse opening balance #32. Verify the counted lot's expiry and unit cost before release.";
 
+const DISPATCH_HOLD_REASON = "Supply request #42. Verify the dispatched lot's expiry and unit cost before release.";
+
+function holdUnverifiedQuantity(itemId, quantity, actor, reason, meta) {
+  const inserted = db.prepare(`
+    INSERT INTO inventory_batches (item_id, quantity_remaining, status, quarantined_reason, quarantined_at, quarantined_by_user_id)
+    VALUES (?, ?, 'quarantined', ?, CURRENT_TIMESTAMP, ?)
+  `).run(itemId, quantity, reason, actor.userId);
+  const batchId = Number(inserted.lastInsertRowid);
+  recordQuarantineEvent({
+    batch: { id: batchId, item_id: itemId, quantity_remaining: quantity },
+    actionType: "quarantine", reason, actor,
+    previousStatus: "", newStatus: "quarantined", meta,
+  });
+  return [{ batch_id: batchId, quantity, expiry_date: null, unit_cost: 0 }];
+}
+
 function HttpError(status, message, extra = {}) {
   return Object.assign(new Error(message), { status, extra });
 }
@@ -165,7 +181,7 @@ function releaseBatchQuarantine({
   if (!isQuarantinedStatus(batch.status)) {
     return { batch, idempotent: true };
   }
-  if (batch.quarantined_reason === BASELINE_HOLD_REASON &&
+  if ([BASELINE_HOLD_REASON, DISPATCH_HOLD_REASON].includes(batch.quarantined_reason) &&
       (!(batch.unit_cost > 0) || (!batch.is_non_expiring && (!batch.expiry_date || batch.expiry_date < getTodayLocal())))) {
     throw HttpError(409, "Verify the opening lot's unit cost and valid expiry or non-expiring status before release.");
   }
@@ -202,6 +218,8 @@ function releaseBatchQuarantine({
 
 module.exports = {
   BASELINE_HOLD_REASON,
+  DISPATCH_HOLD_REASON,
+  holdUnverifiedQuantity,
   recordQuarantineEvent,
   isQuarantinedStatus,
   quarantineBatch,

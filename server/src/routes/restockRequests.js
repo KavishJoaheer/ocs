@@ -6,7 +6,8 @@ const {
   getWeekdayForIsoDate,
   isValidCollectionDate,
 } = require("../lib/collectionDays");
-const { publishSupplyRequestChange } = require("../lib/inventoryRealtime");
+const { reconcilePreCountDispatch, transactionId: historicalDispatchId } = require("../lib/preCountDispatch");
+const { publishInventoryResyncBroadcast, publishSupplyRequestChange } = require("../lib/inventoryRealtime");
 const { sendPushToRole, sendPushToUser } = require("../lib/push");
 const {
   ACTIVE_STATUSES,
@@ -363,6 +364,7 @@ function serializeRequest(row, extras = {}) {
     assigned_to_user_id: row.assigned_to_user_id || null,
     assigned_to_name: namedActor(row.assigned_to_name, row.assigned_to_user_id),
     transfer_transaction_id: transferTransactionId,
+    pre_count_dispatch: transferTransactionId === historicalDispatchId,
     receipt_available: Boolean(transferTransactionId),
     receipt_applicable: status === "completed" || Boolean(transferTransactionId),
     movement_ids: movements.map((movement) => movement.id),
@@ -2265,6 +2267,23 @@ router.post("/:id/assign", (req, res) => {
     "restock request assign notify failed",
   );
   return res.json({ request: updated });
+});
+
+router.post("/:id/pre-count-dispatch", (req, res) => {
+  const id = Number(req.params.id);
+  if (req.body?.confirm !== true) return res.status(400).json({ error: "Confirm the historical bag receipt." });
+  try {
+    const posted = reconcilePreCountDispatch(id, actorFromAuth(req.auth), recordEvent);
+    const request = getRequestById(id);
+    if (posted) {
+      publishInventoryResyncBroadcast({ reason: "pre_count_dispatch" });
+      broadcastSupplyRequestChange(request.doctor_id);
+    }
+    return res.json({ request, idempotent: !posted });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
 });
 
 router.post("/:id/reconcile", (req, res) => {

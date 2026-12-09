@@ -9,7 +9,7 @@ const { isEnvTrue } = require("./envFlags");
 const { availableToPromise, consumeAvailableFefo, listImpactedActiveRequests, reduceReservationsForCorrection, reservedQuantityForItem } = require("./restockFulfilment");
 const { decorateInventoryItems } = require("./inventoryStockState");
 const { resolveAuditActor, isAutomatedMovementMeta } = require("./auditActor");
-const { BASELINE_HOLD_REASON, recordQuarantineEvent } = require("./inventoryQuarantine");
+const { BASELINE_HOLD_REASON, holdUnverifiedQuantity } = require("./inventoryQuarantine");
 const { isValidIsoCalendarDate } = require("./calendarDate");
 const { recordMovementAllocations } = require("./inventoryMovementAllocations");
 const { applyKnownCostToUnpricedDoctorBags } = require("./doctorBagCatalogueSync");
@@ -3093,20 +3093,6 @@ function reviewStocktakeSession(sessionId, { decision, reason, userId, role }) {
   return getStocktakeSession(sessionId, { role: "admin" });
 }
 
-function holdOpeningSurplus(item, quantity, actor) {
-  const inserted = db.prepare(`
-    INSERT INTO inventory_batches (item_id, quantity_remaining, status, quarantined_reason, quarantined_at, quarantined_by_user_id)
-    VALUES (?, ?, 'quarantined', ?, CURRENT_TIMESTAMP, ?)
-  `).run(item.id, quantity, BASELINE_HOLD_REASON, actor.userId);
-  const batchId = Number(inserted.lastInsertRowid);
-  recordQuarantineEvent({
-    batch: { id: batchId, item_id: item.id, quantity_remaining: quantity },
-    actionType: "quarantine", reason: BASELINE_HOLD_REASON, actor,
-    previousStatus: "", newStatus: "quarantined", meta: { stocktake_session_id: 32 },
-  });
-  return [{ batch_id: batchId, quantity, expiry_date: null, unit_cost: 0 }];
-}
-
 function reduceOpeningBalance(item, shortage, batchesBefore) {
   // Retire unbatched stock first. Preserve expired and quarantined units wherever
   // possible so a quantity-only count cannot turn held stock into available stock.
@@ -3163,7 +3149,7 @@ function applyWarehouseOpeningBalance(sessionId, actor) {
       const batchesBefore = batchQuantityTotal(item.id);
       const quantity = Math.abs(line.variance);
       const surplus = line.variance > 0;
-      const allocations = surplus ? holdOpeningSurplus(item, quantity, actor) : reduceOpeningBalance(item, quantity, batchesBefore);
+      const allocations = surplus ? holdUnverifiedQuantity(item.id, quantity, actor, BASELINE_HOLD_REASON, { stocktake_session_id: 32 }) : reduceOpeningBalance(item, quantity, batchesBefore);
       updateInventoryQuantity(item.id, line.physical_quantity);
       assertStocktakeOnHand(item.id, { quantityBefore: item.quantity, batchesBefore });
       const movementId = recordOpsMovement({

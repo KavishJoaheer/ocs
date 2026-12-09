@@ -565,7 +565,8 @@ function buildReceiptByTransaction(transactionId) {
 
   return {
     transaction_id: transactionId,
-    title: "Stock Transfer Note",
+    title: primaryMeta.historical_dispatch_note ? "Historical bag receipt" : "Stock Transfer Note",
+    historical_dispatch_note: primaryMeta.historical_dispatch_note || null,
     date_time: rows[rows.length - 1]?.created_at || rows[0].created_at,
     issued_by_name: primaryMeta.issued_by_name || "",
     received_by_name: primaryMeta.received_by_name || "",

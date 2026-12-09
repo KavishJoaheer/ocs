@@ -2492,6 +2492,8 @@ module.exports = {
   lockPackedFulfilment,
   namesMateriallyMatch,
   postCollectionTransfer,
+  recordTransferMovement,
+  upsertDoctorBagItem,
   previewLegacyReconciliation,
   productivityMetrics,
   readyPackProblem,

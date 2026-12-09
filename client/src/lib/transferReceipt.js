@@ -23,7 +23,7 @@ export function buildTransferReceiptPrintHtml(receipt) {
   return `
       <html>
         <head>
-          <title>Stock Transfer Note - ${escapePrintHtml(receipt?.transaction_id || "")}</title>
+          <title>${escapePrintHtml(receipt?.title || "Stock Transfer Note")} - ${escapePrintHtml(receipt?.transaction_id || "")}</title>
           <style>
             body { font-family: Arial, sans-serif; color: #111; padding: 20px; }
             .header { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px; }
@@ -38,12 +38,13 @@ export function buildTransferReceiptPrintHtml(receipt) {
           <div class="header">
             <div>
               <div class="logo">OCS Medecins</div>
-              <div>Stock Transfer Note</div>
+              <div>${escapePrintHtml(receipt?.title || "Stock Transfer Note")}</div>
             </div>
             <div><strong>Transaction ID:</strong> ${escapePrintHtml(receipt?.transaction_id || "")}</div>
           </div>
           <div class="meta">
-            <div><strong>Date & Time:</strong> ${escapePrintHtml(receipt?.date_time || "")}</div>
+            ${receipt?.historical_dispatch_note ? `<p>${escapePrintHtml(receipt.historical_dispatch_note)}</p>` : ""}
+            <div><strong>${receipt?.historical_dispatch_note ? "Recorded at:" : "Date & Time:"}</strong> ${escapePrintHtml(receipt?.date_time || "")}</div>
             <div><strong>Issued By:</strong> ${escapePrintHtml(receipt?.issued_by_name || "")}</div>
             <div><strong>Received By:</strong> ${escapePrintHtml(receipt?.received_by_name || "")}</div>
           </div>
