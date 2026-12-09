@@ -7,18 +7,6 @@ const { recordMovementAllocations } = require("./inventoryMovementAllocations");
 
 const transactionId = "SR-42-PRE-COUNT-32";
 const reason = "All requested quantities were dispatched before warehouse count #32. The bag receipt was missing. Warehouse quantities were already counted after dispatch.";
-const confirmedQuantities = new Map([
-  ["Ceftriaxone 1g (IM/IV)", 50], ["IV N/S 500ml", 21], ["Dexamethasone 5mg (IM/IV)", 20],
-  ["IV Levofloxacin 500mg/ Levobact/ Leflox", 6], ["Phenergan 50mg/2ml (IM/IV)", 5],
-  ["Spasfon / Gynospan (IM/IV)", 12], ["Esomeprazole 40mg", 15], ["Cannula (Blue)", 8],
-  ["Syringe (5ml)", 10], ["Gauze Non Sterile (5cmx5cm) pack", 1], ["Micropore (2.5cm)", 1],
-  ["IV Pabrinex 5ml /Previta", 24], ["Acupan 20mg/2ml (IM/IV)", 5], ["Lignocaine Vial inj 2%", 1],
-  ["Pregnancy Test", 1], ["Adult Face Mask", 3], ["Intrafix (Drip Set / Infusion set)", 25],
-  ["Cannula (Yellow)", 3], ["Disposal face mask box", 1], ["Disposal gloves (L) box", 1],
-  ["Alcohol Pads box", 1], ["IM Chlorohistol 10mg", 5], ["Sachet Nugene", 3],
-  ["IV Perfalgan 1g (Paracetamol)", 10], ["IV Dextrose 50%", 3],
-]);
-
 function reconcilePreCountDispatch(requestId, actor, recordEvent) {
   if (actor.role !== "admin") throw HttpError(403, "Only an administrator can reconcile this historical dispatch.");
   if (requestId !== 42) throw HttpError(404, "This correction applies only to supply request #42.");
@@ -51,8 +39,18 @@ function reconcilePreCountDispatch(requestId, actor, recordEvent) {
     }
     const normalizedName = name => String(name).trim().replace(/\s+/g, " ");
     const lines = db.prepare("SELECT * FROM restock_request_items WHERE request_id = ? ORDER BY id").all(requestId);
-    if (lines.length !== confirmedQuantities.size || new Set(lines.map(line => normalizedName(line.item_name))).size !== lines.length ||
-        lines.some(line => confirmedQuantities.get(normalizedName(line.item_name)) !== line.quantity)) {
+    const created = db.prepare(`
+      SELECT metadata_json FROM restock_request_events WHERE request_id = ? AND event_type = 'request_created' ORDER BY id LIMIT 1
+    `).get(requestId);
+    const original = JSON.parse(created?.metadata_json || "{}").items || [];
+    const submitted = new Map(original.map(line => [line.inventory_id, line]));
+    const total = lines.reduce((sum, line) => sum + line.quantity, 0);
+    if (original.length !== 25 || submitted.size !== 25 || lines.length !== 25 || total !== 235 ||
+        new Set(lines.map(line => line.inventory_id)).size !== lines.length ||
+        lines.some(line => {
+          const initial = submitted.get(line.inventory_id);
+          return initial?.quantity !== line.quantity || normalizedName(initial.item_name) !== normalizedName(line.item_name);
+        })) {
       throw HttpError(409, "The request lines have changed since the dispatch was confirmed.");
     }
     const fulfilmentId = db.prepare(`
@@ -106,4 +104,4 @@ function reconcilePreCountDispatch(requestId, actor, recordEvent) {
   }).immediate();
 }
 
-module.exports = { reconcilePreCountDispatch, confirmedQuantities, transactionId };
+module.exports = { reconcilePreCountDispatch, transactionId };

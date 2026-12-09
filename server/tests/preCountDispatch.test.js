@@ -10,7 +10,7 @@ process.env.DB_PATH = path.join(directory, "test.db");
 process.env.NODE_ENV = "test";
 
 const { db, initializeDatabase } = require("../src/db");
-const { reconcilePreCountDispatch, confirmedQuantities, transactionId } = require("../src/lib/preCountDispatch");
+const { reconcilePreCountDispatch, transactionId } = require("../src/lib/preCountDispatch");
 const { decorateInventoryItems } = require("../src/lib/inventoryStockState");
 const { getRequestById } = require("../src/routes/restockRequests");
 after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -27,6 +27,7 @@ test("historical dispatch posts a single held bag receipt with independently ver
   assert.throws(() => reconcilePreCountDispatch(41, admin), /#42/);
   assert.throws(post, /opening count/);
   db.prepare("INSERT INTO inventory_stocktake_sessions(id,status,applied_transaction_id) VALUES(32,'applied','ST-32-OPENING')").run();
+  const confirmedQuantities = new Map(Array.from({length:25}, (_, i) => [`Historical receipt test item ${i}`, i === 0 ? 19 : 9]));
   const warehouse = [];
   for (const [name, qty] of confirmedQuantities) {
     let source = db.prepare("SELECT id FROM inventory WHERE stock_scope='ocs' AND item_name=? AND archived_at IS NULL").get(name);
@@ -35,12 +36,14 @@ test("historical dispatch posts a single held bag receipt with independently ver
     db.prepare("INSERT INTO restock_request_items(request_id,inventory_id,item_name,quantity) VALUES (42,?,?,?)").run(source.id,name,qty);
     db.prepare("INSERT INTO inventory_stocktake_session_items(session_id,inventory_id,physical_quantity) VALUES (32,?,3)").run(source.id);
   }
+  const items = db.prepare("SELECT inventory_id,item_name,quantity FROM restock_request_items WHERE request_id=42").all();
+  db.prepare("INSERT INTO restock_request_events (request_id,event_type,metadata_json) VALUES (42,'request_created',?)").run(JSON.stringify({ items }));
   const firstName = [...confirmedQuantities.keys()][0];
   db.prepare("INSERT INTO inventory(item_name,stock_scope,quantity,unit,owner_doctor_id) VALUES (?,'doctor',4,'unit',?)").run(firstName,doctor);
   const count = sql => db.prepare(sql).pluck().get();
   db.prepare("UPDATE restock_request_items SET quantity=99 WHERE inventory_id=?").run(warehouse[0]);
   assert.throws(post, /lines have changed/);
-  db.prepare("UPDATE restock_request_items SET quantity=50 WHERE inventory_id=?").run(warehouse[0]);
+  db.prepare("UPDATE restock_request_items SET quantity=19 WHERE inventory_id=?").run(warehouse[0]);
   db.prepare("UPDATE inventory_stocktake_session_items SET physical_quantity=NULL WHERE inventory_id=?").run(warehouse.at(-1));
   assert.throws(post, /catalogue link/);
   assert.equal(count("SELECT count(*) FROM inventory_movements WHERE reference_type='restock_request' AND reference_id=42"),0);
