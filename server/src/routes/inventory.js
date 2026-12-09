@@ -4845,7 +4845,7 @@ router.get("/stocktake/sessions/:id", (req, res) => {
   if (!["admin", "operator"].includes(req.auth.role)) {
     return res.status(403).json({ error: "Only admin/operator can view stock count sessions." });
   }
-  const session = getStocktakeSession(req.params.id, { role: req.auth.role });
+  const session = getStocktakeSession(req.params.id, { role: req.auth.role, reviewCounted: req.query.review_counted === "1" });
   if (!session) return res.status(404).json({ error: "Stock count session not found." });
   return res.json({ session });
 });
@@ -4886,6 +4886,8 @@ router.post("/stocktake/sessions/:id/submit", (req, res) => {
     assertRoutineOperatorAction(req.auth, req.body, "Submit a stock count session");
     const session = submitStocktakeSession(Number(req.params.id), req.auth.id, {
       finishCounted: Boolean(req.body?.finish_counted),
+      reviewToken: req.body?.review_token ?? null,
+      reviewLines: Array.isArray(req.body?.review_lines) ? req.body.review_lines : [],
     });
     return res.json({ session });
   } catch (error) {

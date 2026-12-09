@@ -363,7 +363,7 @@ export default function OperatorWorkQueuesPanel({
                   Open count #{session.id}
                 </span>
                 <span className="shrink-0 text-slate-500">
-                  {session.status === "recount_required" ? "Recount required" : "Awaiting approval"}
+                  {session.status === "recount_required" ? (session.conflict_count ? `Recount ${session.conflict_count} ${session.conflict_count === 1 ? "item" : "items"}` : "Review recount") : "Awaiting approval"}
                 </span>
               </button>
             ))}

@@ -2308,7 +2308,9 @@ function workQueues() {
     .all();
   const varianceRows = db
     .prepare(`
-      SELECT * FROM inventory_stocktake_sessions
+      SELECT s.*, (SELECT COUNT(*) FROM inventory_stocktake_session_items si
+        WHERE si.session_id = s.id AND si.conflict_status = 'recount_required' AND si.left_unchanged = 0) AS conflict_count
+      FROM inventory_stocktake_sessions s
       WHERE status IN ('submitted', 'recount_required')
       ORDER BY COALESCE(submitted_at, updated_at) ASC, id ASC
     `)

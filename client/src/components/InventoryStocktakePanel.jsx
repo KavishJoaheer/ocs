@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { ClipboardCheck, ChevronLeft, ChevronRight } from "lucide-react";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { ClipboardCheck } from "lucide-react";
 import toast from "react-hot-toast";
 import SectionCard from "./SectionCard.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
@@ -8,7 +8,9 @@ import { useAuth } from "../hooks/useAuth.jsx";
 import { useIsMobile, DENSE_TABLE_BREAKPOINT } from "../hooks/useIsMobile.js";
 import { cx } from "../lib/utils.js";
 import { canCountStocktake, canReviewStocktake, withOperationalOverride } from "../lib/inventoryAccess.js";
-import { setUnsavedWork } from "../lib/unsavedWork.js";
+import StocktakeEntry from "./StocktakeEntry.jsx";
+import { ShipmentHold, ShortageFields, SurplusLotFields } from "./StocktakeLineDetails.jsx";
+import { surplusLotReady } from "../lib/stocktakeReview.js";
 import EmergencyOverrideDialog from "./EmergencyOverrideDialog.jsx";
 
 function isBlankCount(value) {
@@ -51,199 +53,8 @@ function isCountMismatch(line) {
   return Number(line?.variance || 0) !== 0;
 }
 
-function formatIsoDate(value) {
-  const match = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return "";
-  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
-}
-
-function shipmentHoldCopy(line) {
-  const shipments = Array.isArray(line?.pending_shipments) ? line.pending_shipments : [];
-  const waiting = Number(line?.pending_shipment_quantity || 0);
-  if (!waiting || !shipments.length) return "";
-  const extra = Number(line?.variance || 0);
-  const first = shipments[0];
-  const detail = [first.supplier, formatIsoDate(first.received_date), first.delivery_note ? `note ${first.delivery_note}` : ""]
-    .filter(Boolean)
-    .join(", ");
-  const lead = shipments.length === 1
-    ? `Bulk Delivery #${first.shipment_id} has ${waiting} of this item waiting${detail ? ` (${detail})` : ""}.`
-    : `${shipments.length} Bulk Delivery records have ${waiting} of this item waiting.`;
-  const follow = extra > waiting
-    ? " This count adds that delivery. What is still extra is a new lot on this line."
-    : " This count adds that delivery. Stay on this count.";
-  return lead + follow;
-}
-
-function surplusLotReady(line) {
-  const expiryOk = Boolean(line?.surplus_is_non_expiring) || Boolean(String(line?.surplus_expiry_date || "").trim());
-  const supplierOk = String(line?.surplus_supplier_name || "").trim().length >= 2;
-  const deliveredOk = Boolean(String(line?.surplus_received_date || "").trim());
-  return expiryOk && supplierOk && deliveredOk;
-}
-
-function missingSurplusLotFields(line) {
-  const missing = [];
-  if (!line?.surplus_is_non_expiring && !String(line?.surplus_expiry_date || "").trim()) {
-    missing.push("expiry date or Does not expire");
-  }
-  if (String(line?.surplus_supplier_name || "").trim().length < 2) missing.push("supplier");
-  if (!String(line?.surplus_received_date || "").trim()) missing.push("delivery date");
-  return missing;
-}
-
-function readableList(items) {
-  if (items.length < 2) return items[0] || "required details";
-  if (items.length === 2) return `${items[0]} and ${items[1]}`;
-  return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
-}
-
-function ShipmentHold({ line }) {
-  return <p className="text-sm text-slate-700">{shipmentHoldCopy(line)}</p>;
-}
-
-function SurplusLotFields({ line, disabled, onChange }) {
-  const extra = Number(line.variance || 0);
-  const knownExtra = line.variance != null && extra > 0;
-  const nonExpiring = Boolean(line.surplus_is_non_expiring);
-  return (
-    <div className="space-y-2 rounded-xl border border-amber-200 bg-white px-3 py-3">
-      <p className="text-xs text-slate-600">
-        {knownExtra
-          ? `${extra} more than expected. Enter the expiry, supplier, and delivery date for this extra. The old lot stays as it is.`
-          : "This count is higher than the shelf record. Enter the expiry, supplier, and delivery date for the extra while you still have the box. The old lot stays as it is."}
-      </p>
-      <label className="flex items-center gap-2 text-sm text-slate-700">
-        <input
-          type="checkbox"
-          checked={nonExpiring}
-          disabled={disabled}
-          onChange={(event) =>
-            onChange({
-              surplus_is_non_expiring: event.target.checked,
-              surplus_expiry_date: event.target.checked ? "" : line.surplus_expiry_date,
-            })
-          }
-        />
-        Does not expire
-      </label>
-      <label className="space-y-1 text-xs font-semibold text-slate-600">
-        New lot expiry
-        <input
-          type="date"
-          disabled={disabled || nonExpiring}
-          value={String(line.surplus_expiry_date || "").slice(0, 10)}
-          onChange={(event) => onChange({ surplus_expiry_date: event.target.value, surplus_is_non_expiring: false })}
-          className="min-h-11 w-full rounded-lg border border-slate-200 px-2 text-sm font-normal text-slate-800"
-        />
-      </label>
-      <label className="space-y-1 text-xs font-semibold text-slate-600">
-        Supplier
-        <input
-          type="text"
-          disabled={disabled}
-          value={line.surplus_supplier_name || ""}
-          onChange={(event) => onChange({ surplus_supplier_name: event.target.value })}
-          placeholder="Who delivered this stock?"
-          className="min-h-11 w-full rounded-lg border border-slate-200 px-2 text-sm font-normal text-slate-800"
-        />
-      </label>
-      <label className="space-y-1 text-xs font-semibold text-slate-600">
-        Date of delivery
-        <input
-          type="date"
-          disabled={disabled}
-          value={String(line.surplus_received_date || "").slice(0, 10)}
-          onChange={(event) => onChange({ surplus_received_date: event.target.value })}
-          className="min-h-11 w-full rounded-lg border border-slate-200 px-2 text-sm font-normal text-slate-800"
-        />
-      </label>
-      <label className="space-y-1 text-xs font-semibold text-slate-600">
-        Unit cost (optional — leave blank to copy last known)
-        <input
-          type="number"
-          min="0"
-          step="0.01"
-          disabled={disabled}
-          value={line.surplus_unit_cost ?? ""}
-          onChange={(event) => onChange({ surplus_unit_cost: event.target.value })}
-          className="min-h-11 w-full rounded-lg border border-slate-200 px-2 text-sm font-normal text-slate-800"
-        />
-      </label>
-    </div>
-  );
-}
-
-function ShortageFields({ line, disabled, onChange }) {
-  const choices = [["wasted", "Wasted"], ["expired", "Expired"]];
-  return (
-    <div className="space-y-2 rounded-xl border border-rose-200 bg-white px-3 py-3">
-      <p className="text-xs text-slate-600">
-        This count is lower than the shelf record. Supply given to a doctor is already on the transfer record. Mark what is still missing as wasted or expired.
-      </p>
-      <div className="flex flex-wrap gap-2">
-        {choices.map(([value, label]) => (
-          <button
-            key={value}
-            type="button"
-            disabled={disabled}
-            onClick={() => onChange({ shortage_reason: value, shortage_doctor_id: null })}
-            className={`min-h-11 rounded-xl border px-3 text-sm font-semibold ${
-              line.shortage_reason === value ? "border-rose-700 bg-rose-700 text-white" : "border-slate-200 text-slate-700"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {line.needs_shortage_cost ? (
-        <label className="flex flex-col gap-1 text-xs font-semibold text-slate-700">
-          Cost per unit for the units with no lot
-          <input
-            type="number"
-            min="0.01"
-            step="0.01"
-            inputMode="decimal"
-            disabled={disabled}
-            value={line.shortage_unit_cost ?? ""}
-            onChange={(event) => onChange({ shortage_unit_cost: event.target.value })}
-            className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-slate-800"
-          />
-          <span className="font-normal text-slate-500">
-            These units have no lot and no catalogue cost. Enter a cost so the wastage is recorded.
-          </span>
-        </label>
-      ) : null}
-    </div>
-  );
-}
-
 function hasUnexplainedMovement(line) {
   return Number(line?.unexplained_movement_quantity || 0) !== 0;
-}
-
-function keepEnteredLineDetails(previous, next) {
-  if (!previous?.items || !next?.items) return next;
-  const localById = new Map(previous.items.map((line) => [line.id, line]));
-  return {
-    ...next,
-    items: next.items.map((line) => {
-      const local = localById.get(line.id);
-      if (!local) return line;
-      return {
-        ...line,
-        surplus_expiry_date: line.needs_new_lot ? (local.surplus_expiry_date ?? line.surplus_expiry_date) : line.surplus_expiry_date,
-        surplus_is_non_expiring: line.needs_new_lot ? Boolean(local.surplus_is_non_expiring) : line.surplus_is_non_expiring,
-        surplus_unit_cost: line.needs_new_lot ? (local.surplus_unit_cost ?? line.surplus_unit_cost) : line.surplus_unit_cost,
-        surplus_supplier_name: line.needs_new_lot ? (local.surplus_supplier_name ?? line.surplus_supplier_name) : line.surplus_supplier_name,
-        surplus_received_date: line.needs_new_lot ? (local.surplus_received_date ?? line.surplus_received_date) : line.surplus_received_date,
-        shortage_reason: line.needs_shortage ? (local.shortage_reason || line.shortage_reason) : line.shortage_reason,
-        shortage_unit_cost: line.needs_shortage ? (local.shortage_unit_cost ?? line.shortage_unit_cost) : line.shortage_unit_cost,
-        shortage_doctor_id: null,
-      };
-    }),
-  };
 }
 
 function countStatusLabel(status) {
@@ -275,22 +86,11 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const [saving, setSaving] = useState(false);
   const [confirmFullOpen, setConfirmFullOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
-  const [finishOpen, setFinishOpen] = useState(false);
-  const [mobileIndex, setMobileIndex] = useState(0);
-  const [reviewUncounted, setReviewUncounted] = useState(false);
   const [reviewMismatchesOnly, setReviewMismatchesOnly] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [lastSavedAt, setLastSavedAt] = useState("");
   const [applying, setApplying] = useState(false);
-  const [editedIds, setEditedIds] = useState({});
-  const skipBlurSave = useRef(false);
-
-  useEffect(() => {
-    setUnsavedWork("stocktake", Object.keys(editedIds).length > 0);
-    return () => setUnsavedWork("stocktake", false);
-  }, [editedIds]);
-
   const bagDoctors = useMemo(
     () => (Array.isArray(doctors) ? doctors.filter((doctor) => doctor?.id) : []),
     [doctors],
@@ -408,11 +208,9 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
       setActive(payload.session);
       setLastSavedAt(payload.session?.last_saved_at || "");
       setConfirmFullOpen(false);
-      setMobileIndex(0);
-      setReviewUncounted(isMobile);
+      setSheetQuery("");
       setRejectOpen(false);
-      setEditedIds({});
-      toast.success("Stock count started. System quantities stay hidden until you submit.");
+      toast.success("Stock count started. Enter the quantities on the shelf.");
     } catch (error) {
       toast.error(error.message || "Could not start the stock count.");
     } finally {
@@ -428,209 +226,17 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     try {
       const payload = await api.get(`/inventory/stocktake/sessions/${id}`);
       setActive(payload.session);
+      setReviewMismatchesOnly(payload.session?.status === "submitted" && canReview && payload.session?.discrepancy_count > 0);
       setLastSavedAt(payload.session?.last_saved_at || "");
       setSheetQuery("");
-      setMobileIndex(0);
-      setReviewUncounted(
-        isMobile && ["draft", "in_progress", "recount_required"].includes(payload.session?.status),
-      );
       setRejectOpen(false);
-      setEditedIds({});
     } catch (error) {
       toast.error(error.message || "Could not open this session.");
     }
   }
 
-  function editedLines() {
-    return (active?.items || [])
-      .filter((line) => editedIds[line.id] && !isBlankCount(line.physical_quantity))
-      .map((line) => ({
-        id: line.id,
-        physical_quantity: line.physical_quantity,
-        reason: line.reason || "",
-        conflict_detected_at: line.conflict_detected_at || "",
-        expected_row_version: line.live_row_version,
-        conflict: String(line.conflict_status || "") === "recount_required",
-      }));
-  }
-
-  function uncountedLines() {
-    return (active?.items || []).filter((line) => isBlankCount(line.physical_quantity));
-  }
-
   function isClosedSession(status) {
     return ["rejected", "cancelled", "applied"].includes(status);
-  }
-
-  async function persistEditedLines() {
-    const pending = editedLines();
-    const ordinary = pending.filter((line) => !line.conflict);
-    const recount = pending.filter((line) => line.conflict);
-    if (!ordinary.length && !recount.length) return active;
-    let session = active;
-    if (ordinary.length) {
-      const payload = await api.patch(`/inventory/stocktake/sessions/${active.id}`, {
-        lines: ordinary.map(({ id, physical_quantity, reason }) => ({ id, physical_quantity, reason })),
-      });
-      session = payload.session;
-    }
-    if (recount.length) {
-      const payload = await api.post(`/inventory/stocktake/sessions/${active.id}/recount`, {
-        lines: recount.map((line) => ({
-          id: line.id,
-          physical_quantity: line.physical_quantity,
-          reason: line.reason,
-          conflict_detected_at: line.conflict_detected_at,
-          expected_row_version: line.expected_row_version,
-        })),
-      });
-      session = payload.session;
-    }
-    const kept = keepEnteredLineDetails(active, session);
-    setActive(kept);
-    setLastSavedAt(kept?.last_saved_at || new Date().toISOString());
-    setEditedIds({});
-    return kept;
-  }
-
-  async function saveProgress({ silent = false } = {}) {
-    if (!active) return;
-    const pending = editedLines();
-    if (!pending.length) {
-      if (!silent) toast.success("No new counts to save.");
-      return;
-    }
-    setSaving(true);
-    try {
-      await persistEditedLines();
-      if (!silent) toast.success(pending.some((line) => line.conflict) ? "Recount saved." : "Counts saved.");
-    } catch (error) {
-      toast.error(error.message || "Could not save counts.");
-      throw error;
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function lineExplanations(session) {
-    return (session?.items || [])
-      .filter((line) => line.needs_new_lot || line.needs_shortage)
-      .map((line) => {
-        const local = (active?.items || []).find((row) => row.id === line.id) || line;
-        return {
-          id: line.id,
-          surplus_expiry_date: local.surplus_expiry_date || "",
-          surplus_is_non_expiring: Boolean(local.surplus_is_non_expiring),
-          surplus_unit_cost: local.surplus_unit_cost ?? "",
-          surplus_supplier_name: local.surplus_supplier_name || "",
-          surplus_received_date: local.surplus_received_date || "",
-          shortage_reason: local.shortage_reason || "",
-          shortage_unit_cost: local.shortage_unit_cost ?? "",
-          shortage_doctor_id: null,
-        };
-      });
-  }
-
-  function explanationGap(session) {
-    const missingLot = (session?.items || []).find((line) => line.needs_new_lot && !surplusLotReady(line));
-    const missingReason = (session?.items || []).find((line) => line.needs_shortage && !["wasted", "expired"].includes(line.shortage_reason));
-    if (!missingLot && !missingReason) return null;
-    if (missingReason) {
-      return {
-        itemName: missingReason.item_name,
-        message: `${missingReason.item_name}: mark the missing supply as wasted or expired.`,
-      };
-    }
-    return {
-      itemName: missingLot.item_name,
-      message: `${missingLot.item_name}: enter ${readableList(missingSurplusLotFields(missingLot))} for the extra counted stock.`,
-    };
-  }
-
-  function showExplanationGap(gap) {
-    if (!gap) return false;
-    setSheetQuery(gap.itemName || "");
-    setMobileIndex(0);
-    toast.error(gap.message);
-    return true;
-  }
-
-  async function persistExplanations() {
-    let session = active;
-    if (Object.keys(editedIds).length) {
-      session = await persistEditedLines();
-    }
-    const explanations = lineExplanations(session);
-    if (explanations.length) {
-      const saved = await api.patch(`/inventory/stocktake/sessions/${active.id}/new-lots`, { lines: explanations });
-      session = saved.session;
-      setActive(session);
-    }
-    return session;
-  }
-
-  async function submitSession() {
-    if (!active) return;
-    const remaining = uncountedLines().length;
-    if (remaining > 0) {
-      toast.error(
-        `${remaining} line${remaining === 1 ? "" : "s"} still uncounted. Enter a count, including 0 where the shelf is empty, before submitting.`,
-      );
-      setReviewUncounted(true);
-      return;
-    }
-    setSaving(true);
-    try {
-      const session = await persistExplanations();
-      const gap = explanationGap(session);
-      if (showExplanationGap(gap)) return;
-      const payload = await api.post(`/inventory/stocktake/sessions/${active.id}/submit`);
-      setActive(payload.session);
-      setEditedIds({});
-      toast.success("Stock count submitted for approval.");
-      await onApplied?.();
-    } catch (error) {
-      if (error.status === 409 && error.data?.session) {
-        setActive(error.data.session);
-      }
-      toast.error(error.message || "Could not submit this session.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function finishCountedItems() {
-    if (!active) return;
-    const countedNow = (active.items || []).filter((line) => !line.left_unchanged && !isBlankCount(line.physical_quantity)).length;
-    if (countedNow < 1) {
-      toast.error("Count at least one item, or cancel this count.");
-      setFinishOpen(false);
-      return;
-    }
-    setSaving(true);
-    try {
-      const session = await persistExplanations();
-      const gap = explanationGap(session);
-      if (showExplanationGap(gap)) {
-        setFinishOpen(false);
-        return;
-      }
-      const payload = await api.post(`/inventory/stocktake/sessions/${active.id}/submit`, {
-        finish_counted: true,
-      });
-      setActive(payload.session);
-      setEditedIds({});
-      setFinishOpen(false);
-      toast.success("Counted items submitted. Items you did not count were left unchanged.");
-      await onApplied?.();
-    } catch (error) {
-      if (error.status === 409 && error.data?.session) {
-        setActive(error.data.session);
-      }
-      toast.error(error.message || "Could not finish this count.");
-    } finally {
-      setSaving(false);
-    }
   }
 
   async function cancelSession() {
@@ -639,7 +245,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     try {
       await api.post(`/inventory/stocktake/sessions/${active.id}/cancel`);
       setActive(null);
-      setEditedIds({});
       setCancelOpen(false);
       toast.success("Stock count cancelled. Stock was not changed.");
       await onApplied?.();
@@ -667,7 +272,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           );
           return;
         }
-        await persistExplanations();
+        if (surplusPayloadLines().length) await saveNewLots();
       }
       const payload = await api.post(`/inventory/stocktake/sessions/${active.id}/review`, {
         decision,
@@ -774,60 +379,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     }
   }
 
-  async function moveMobile(delta) {
-    const nextIndex = Math.min(Math.max(mobileRows.length - 1, 0), Math.max(0, mobileIndex + delta));
-    if (nextIndex === mobileIndex) return;
-    const currentId = mobileRows[mobileIndex]?.id;
-    let session = active;
-    if (Object.keys(editedIds).length) {
-      try {
-        session = await persistEditedLines();
-      } catch (error) {
-        toast.error(error.message || "Could not save counts.");
-        return;
-      }
-      if (reviewUncounted) return;
-    }
-    const savedLine = (session?.items || []).find((line) => line.id === currentId);
-    if (delta > 0 && savedLine?.needs_new_lot && !surplusLotReady(savedLine)) {
-      toast.error("Enter the expiry, supplier, and delivery date for this extra before the next item.");
-      return;
-    }
-    if (delta > 0 && savedLine?.needs_shortage && !["wasted", "expired"].includes(savedLine.shortage_reason)) {
-      toast.error("Mark the missing supply as wasted or expired.");
-      return;
-    }
-    if (delta > 0 && savedLine && (savedLine.needs_new_lot || savedLine.needs_shortage)) {
-      try {
-        const payload = await api.patch(`/inventory/stocktake/sessions/${active.id}/new-lots`, {
-          lines: [{
-            id: savedLine.id,
-            surplus_expiry_date: savedLine.surplus_expiry_date || "",
-            surplus_is_non_expiring: Boolean(savedLine.surplus_is_non_expiring),
-            surplus_unit_cost: savedLine.surplus_unit_cost ?? "",
-            surplus_supplier_name: savedLine.surplus_supplier_name || "",
-            surplus_received_date: savedLine.surplus_received_date || "",
-            shortage_reason: savedLine.shortage_reason || "",
-            shortage_doctor_id: null,
-          }],
-        });
-        setActive(payload.session);
-      } catch (error) {
-        toast.error(error.message || "Could not save this line.");
-        return;
-      }
-    }
-    setMobileIndex(nextIndex);
-  }
-
-  function updateLine(id, physical_quantity) {
-    setEditedIds((current) => ({ ...current, [id]: true }));
-    setActive((current) => ({
-      ...current,
-      items: current.items.map((row) => (row.id === id ? { ...row, physical_quantity } : row)),
-    }));
-  }
-
   function updateSurplus(id, patch) {
     setActive((current) => ({
       ...current,
@@ -838,7 +389,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const rows = active?.items || [];
   const submitted = ["submitted", "approved", "rejected", "applied"].includes(active?.status);
   const recountRequired = active?.status === "recount_required";
-  const remainingUncounted = active && (!submitted || recountRequired) ? uncountedLines().length : 0;
   const countedNow = (active?.items || []).filter((line) => !line.left_unchanged && !isBlankCount(line.physical_quantity)).length;
   const leftUnchangedCount = (active?.items || []).filter((line) => line.left_unchanged).length;
   const canCancelCount = Boolean(
@@ -868,33 +418,26 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     if (!sheetQueryText) return true;
     return String(line.item_name || "").toLowerCase().includes(sheetQueryText);
   }
-  const visibleRows = (submitted && reviewMismatchesOnly
-    ? mismatchRows
-    : reviewUncounted && canEditCounts && isMobile
-      ? rows.filter((line) => isBlankCount(line.physical_quantity) || editedIds[line.id])
-      : rows
-  ).filter(matchesSheet);
+  const visibleRows = (submitted && reviewMismatchesOnly ? mismatchRows : rows).filter(matchesSheet);
   const sheetColumnCount = 2 + (submitted ? 5 : 0) + (recountRequired ? 1 : 0);
-  const mobileRows = (reviewUncounted ? uncountedLines() : rows).filter(matchesSheet);
-  const mobileLine = mobileRows[mobileIndex] || null;
-
-  useEffect(() => {
-    if (mobileIndex >= mobileRows.length) setMobileIndex(0);
-  }, [mobileRows.length, mobileIndex]);
-
+  const overlapping = scopeChosen && scopePreview?.open_session;
+  const resume = overlapping && (sessions.find((entry) => entry.id === overlapping.id) || overlapping);
+  const resumeLabel = resume?.status === "recount_required" && resume.conflict_count
+    ? `Recount ${resume.conflict_count} items`
+    : ["approved", "submitted"].includes(resume?.status) ? "View count" : "Resume count";
   return (
     <>
     <SectionCard
       title="Stock Count"
-      subtitle="Operators count the shelf or a doctor bag. Admin then compares this count with the last recorded count, including stock that moved in between."
+      subtitle={active ? undefined : "Choose a warehouse category or a doctor’s bag to start or resume a count."}
       actions={
-        <span className="inline-flex items-center gap-1.5 rounded-2xl bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-700">
+        !active && <span className="inline-flex items-center gap-1.5 rounded-2xl bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-700">
           <ClipboardCheck className="size-3.5" />
           Count history
         </span>
       }
     >
-      {active ? (
+      {active && !canEditCounts ? (
         <button
           type="button"
           onClick={() => setActive(null)}
@@ -902,7 +445,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         >
           All counts
         </button>
-      ) : (
+      ) : !active ? (
       <>
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -911,6 +454,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
             value={scope}
             onChange={(event) => {
               setScope(event.target.value);
+              setScopePreview(null);
               setConfirmFullOpen(false);
             }}
             className="min-h-11 rounded-xl border border-slate-200 px-3 py-2 text-sm font-normal normal-case text-slate-800"
@@ -939,10 +483,10 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           <button
             type="button"
             disabled={creating || !scopeChosen || !scopePreview?.scope_token}
-            onClick={createSession}
+            onClick={resume ? () => openSession(resume.id) : createSession}
             className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#2d8f98] px-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
           >
-            Start Stock Count
+            {resume ? resumeLabel : "Start Stock Count"}
           </button>
         ) : (
           <button
@@ -958,7 +502,11 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         <p>Scope: <strong>{selectedFolderName}</strong></p>
         <p>Items in scope: <strong>{scopeChosen ? (scopePreview ? scopePreview.item_count : "…") : "Choose a location"}</strong></p>
         <p>Counter / assignee: <strong>{user?.full_name || user?.username || "You"}</strong></p>
-        {scope === "all" ? (
+        {resume ? (
+          <p className="mt-2">Count #{resume.id} · {resume.doctor_name || resume.folder_name || "Warehouse"} · {countStatusLabel(resume.status)}
+            {resume.counted_count != null && ` · ${Math.max(0, resume.item_count - resume.counted_count - (resume.left_unchanged_count || 0))} uncounted`}
+          </p>
+        ) : scope === "all" ? (
           <p className="mt-2 font-semibold text-amber-800">
             All OCS folders will be counted ({scopePreview?.item_count ?? scopedItems.length} items). Confirm before starting a full-catalogue session.
           </p>
@@ -1037,15 +585,16 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         </div>
       ) : null}
       </>
-      )}
+      ) : null}
 
+      {active?.status === "submitted" && canReview && (!shortageReady || !surplusLotsReady) ? <p className="mb-3 text-sm font-semibold text-amber-800">Review the outstanding differences before recording stock.</p> : null}
       {active?.status === "cancelled" ? (
         <div className="mb-4 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
           This count was cancelled. Saved numbers were kept for the record and stock was not changed.
         </div>
       ) : null}
 
-      {recountRequired ? (
+      {recountRequired && !canEditCounts ? (
         <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
           <p className="font-semibold">Recount required</p>
           <p className="mt-1 text-xs">
@@ -1055,7 +604,11 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         </div>
       ) : null}
 
-      {active ? (
+      {canEditCounts ? (
+        <StocktakeEntry key={active.id} session={active} setSession={setActive} isMobile={isMobile}
+          onClose={() => { setActive(null); setScopePreview(null); setScope(""); onApplied?.(); }}
+          onCancel={() => setCancelOpen(true)} onSubmitted={onApplied} />
+      ) : active ? (
         <div className="space-y-3">
           <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Count #{active.id} · {countStatusLabel(active.status)} · {countedNow} of {countingTotal} ({progress}%)
@@ -1075,12 +628,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           {sheetQueryText && !visibleRows.length ? (
             <p className="text-sm text-slate-500">No items match this search.</p>
           ) : null}
-          {!submitted && rows.some((line) => line.needs_new_lot || line.delivery_in_count || line.needs_shortage) ? (
-            <p className="text-sm text-amber-900">
-              A higher count adds the delivery on that line. A lower count records wasted or expired supply. Supply given to a doctor is already on the transfer record.
-            </p>
-          ) : null}
-
           {submitted ? (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
               <p>
@@ -1107,7 +654,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
 
           {isMobile && !canEditCounts ? (
             <div className="space-y-2 lg:hidden">
-              {rows.map((line) => (
+              {visibleRows.map((line) => (
                 <div key={line.id} className="rounded-2xl border border-slate-200 px-3 py-3 text-sm">
                   <p className="font-semibold text-slate-900">{line.item_name}</p>
                   <p className="text-xs text-slate-500">
@@ -1181,91 +728,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
             </div>
           ) : null}
 
-          {isMobile && canEditCounts ? (
-            mobileLine ? (
-              <div className="space-y-4 rounded-2xl border border-slate-200 p-4">
-                <p className="sticky top-0 bg-white pb-2 text-base font-bold text-slate-900">{mobileLine.item_name}</p>
-                <p className="text-xs text-slate-500">{mobileIndex + 1} of {mobileRows.length}</p>
-                <label className="space-y-2">
-                  <span className="text-sm font-semibold text-slate-700">Physical count</span>
-                  <input
-                    type="number"
-                    min="0"
-                    inputMode="numeric"
-                    value={mobileLine.physical_quantity ?? ""}
-                    onChange={(event) => updateLine(mobileLine.id, event.target.value)}
-                    className="w-full min-h-11 rounded-xl border border-slate-200 px-3 text-lg"
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={() => updateLine(mobileLine.id, "0")}
-                  className="inline-flex min-h-11 w-full items-center justify-center rounded-xl border border-slate-200 text-sm font-semibold"
-                >
-                  Counted as zero
-                </button>
-                {mobileLine.delivery_in_count ? <ShipmentHold line={mobileLine} /> : null}
-                {mobileLine.needs_new_lot ? (
-                    <div className="space-y-2">
-                      <SurplusLotFields
-                        line={mobileLine}
-                        disabled={!canEditNewLots}
-                        onChange={(patch) => updateSurplus(mobileLine.id, patch)}
-                      />
-                      {canEditNewLots ? (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => void saveNewLots().catch(() => {})}
-                          className="inline-flex min-h-11 w-full items-center justify-center rounded-xl border border-amber-300 bg-white px-3 text-sm font-semibold text-amber-950 disabled:opacity-60"
-                        >
-                          {saving ? "Saving…" : "Save line details"}
-                        </button>
-                      ) : null}
-                    </div>
-                ) : null}
-                {mobileLine.needs_shortage ? (
-                  <div className="space-y-2">
-                    <ShortageFields
-                      line={mobileLine}
-                      disabled={!canEditNewLots}
-                      onChange={(patch) => updateSurplus(mobileLine.id, patch)}
-                    />
-                    {canEditNewLots ? (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void saveNewLots().catch(() => {})}
-                        className="inline-flex min-h-11 w-full items-center justify-center rounded-xl border border-rose-200 bg-white px-3 text-sm font-semibold text-rose-900 disabled:opacity-60"
-                      >
-                        {saving ? "Saving…" : "Save line details"}
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={mobileIndex <= 0 || saving}
-                    onClick={() => void moveMobile(-1)}
-                    className="inline-flex min-h-11 items-center justify-center gap-1 rounded-xl border border-slate-200 disabled:opacity-40"
-                  >
-                    <ChevronLeft className="size-4" /> Previous
-                  </button>
-                  <button
-                    type="button"
-                    disabled={mobileIndex >= mobileRows.length - 1 || saving}
-                    onClick={() => void moveMobile(1)}
-                    className="inline-flex min-h-11 items-center justify-center gap-1 rounded-xl border border-slate-200 disabled:opacity-40"
-                  >
-                    Next <ChevronRight className="size-4" />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <p className="text-sm text-slate-500">No remaining uncounted items.</p>
-            )
-          ) : isMobile ? null : (
+          {isMobile ? null : (
             <div className="hidden overflow-x-auto rounded-2xl border border-slate-200 lg:block">
               <table className="min-w-full text-sm">
                 <thead className="bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1330,23 +793,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
                         {line.left_unchanged ? (
                           <span className="text-xs font-semibold text-slate-500">Left unchanged</span>
                         ) : (
-                          <input
-                            type="number"
-                            min="0"
-                            disabled={!canEditCounts}
-                            value={line.physical_quantity ?? ""}
-                            data-count-line={line.id}
-                            onWheel={(event) => event.currentTarget.blur()}
-                            onChange={(event) => updateLine(line.id, event.target.value)}
-                            onBlur={() => {
-                              if (skipBlurSave.current) {
-                                skipBlurSave.current = false;
-                                return;
-                              }
-                              if (editedIds[line.id]) void saveProgress({ silent: true });
-                            }}
-                            className="min-h-11 w-24 rounded-lg border border-slate-200 px-2 py-1 text-right"
-                          />
+                          <span>{formatCountValue(line.physical_quantity)}</span>
                         )}
                       </td>
                       {submitted ? (
@@ -1385,9 +832,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
                               <button
                                 type="button"
                                 disabled={saving}
-                                onMouseDown={() => {
-                                  skipBlurSave.current = true;
-                                }}
                                 onClick={() => void saveNewLots().catch(() => {})}
                                 className="inline-flex min-h-11 items-center justify-center rounded-xl border border-amber-300 bg-white px-3 text-sm font-semibold text-amber-950 disabled:opacity-60"
                               >
@@ -1406,77 +850,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           )}
 
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-          {!submitted ? (
-              <>
-                {remainingUncounted > 0 ? (
-                  <p className="w-full text-xs font-semibold text-amber-700">
-                    {remainingUncounted} line{remainingUncounted === 1 ? "" : "s"} still uncounted. Blank is not zero.
-                    {countedNow > 0
-                      ? " Finish the items you counted, or cancel this count."
-                      : " Cancel this count if you do not want to continue."}
-                  </p>
-                ) : null}
-                <button
-                  type="button"
-                  data-stock-save
-                  onMouseDown={() => {
-                    skipBlurSave.current = true;
-                  }}
-                  disabled={saving || !canEditCounts}
-                  onClick={() => {
-                    skipBlurSave.current = false;
-                    void saveProgress().catch(() => {});
-                  }}
-                  className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-sm font-semibold"
-                >
-                  {saving ? "Saving…" : recountRequired ? "Save recount" : "Save progress"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isMobile) {
-                      setReviewUncounted((value) => !value);
-                      return;
-                    }
-                    const next = (active?.items || []).find((line) => isBlankCount(line.physical_quantity) && !line.left_unchanged);
-                    const input = next ? document.querySelector(`[data-count-line="${next.id}"]`) : null;
-                    if (!input) {
-                      toast.success("Every line has a count.");
-                      return;
-                    }
-                    input.scrollIntoView({ block: "center" });
-                    input.focus();
-                  }}
-                  className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-sm font-semibold"
-                >
-                  {isMobile && reviewUncounted ? "Show all lines" : "Review uncompleted"}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || remainingUncounted > 0 || !canEditCounts}
-                  onClick={submitSession}
-                  className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#2d8f98] px-3 text-sm font-bold text-white disabled:opacity-60"
-                >
-                  Submit counts
-                </button>
-                {remainingUncounted > 0 && countedNow > 0 ? (
-                  <button
-                    type="button"
-                    disabled={saving || !canEditCounts}
-                    onMouseDown={() => {
-                      skipBlurSave.current = true;
-                    }}
-                    onClick={() => {
-                      skipBlurSave.current = false;
-                      setFinishOpen(true);
-                    }}
-                    className="inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-3 text-sm font-semibold"
-                  >
-                    Finish counted items
-                  </button>
-                ) : null}
-              </>
-            ) : null}
             {canReview && active.status === "submitted" ? (
               <>
                 {mismatchRows.length > 0 ? (
@@ -1490,6 +863,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
                 ) : null}
                 <button
                   type="button"
+                  disabled={saving || !shortageReady}
                   onClick={() => review("approved")}
                   className="inline-flex min-h-11 items-center justify-center rounded-xl bg-emerald-600 px-3 text-sm font-bold text-white"
                 >
@@ -1566,17 +940,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
       confirmLabel="Cancel count"
       cancelLabel="Keep counting"
       tone="danger"
-      busy={saving}
-    />
-    <ConfirmDialog
-      open={finishOpen}
-      onClose={() => setFinishOpen(false)}
-      onConfirm={() => void finishCountedItems()}
-      title="Finish the items you counted?"
-      description={`${remainingUncounted} item${remainingUncounted === 1 ? "" : "s"} were not counted and will stay as they are. ${countedNow} counted item${countedNow === 1 ? "" : "s"} will be sent for approval.`}
-      confirmLabel="Finish counted items"
-      cancelLabel="Keep counting"
-      tone="primary"
       busy={saving}
     />
     <ConfirmDialog

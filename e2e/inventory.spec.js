@@ -660,18 +660,13 @@ test.describe("Inventory workflow", () => {
     await showStockCount(page, session.id);
     await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
     await expect(page.getByRole("button", { name: "Cancel count" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Submit counts" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Review count" })).toBeDisabled();
     const countedRow = page.locator("tr", { hasText: countedItem.item_name });
-    await countedRow.locator("input[type='number']").fill("3");
-    await expect(countedRow.locator("input[type='number']")).toHaveValue("3");
-    await expect(countedRow).toBeVisible();
-    await page.getByRole("button", { name: "Finish counted items" }).click();
-    const finishDialog = page.getByRole("dialog", { name: "Finish the items you counted?" });
-    await expect(finishDialog).toBeVisible();
-    await finishDialog.getByRole("button", { name: "Finish counted items" }).click();
-    await expect(page.getByText("Counted items submitted. Items you did not count were left unchanged.")).toBeVisible({
-      timeout: 15_000,
-    });
+    await countedRow.getByRole("textbox").fill("3");
+    await page.getByRole("button", { name: "Review count" }).click();
+    await expect(page.getByText("1 counted · 1 skipped · 0 flagged")).toBeVisible();
+    await page.getByRole("button", { name: "Send for review" }).click();
+    await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
     await expect(page.getByText("Left unchanged", { exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: "Cancel count" }).click();
@@ -707,14 +702,94 @@ test.describe("Inventory workflow", () => {
     });
     await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
     await expect(page.getByText(item.item_name)).toBeVisible();
-    const countInput = page.locator("table input[type='number']").first();
+    const countInput = page.getByRole("textbox", { name: `Shelf quantity for ${item.item_name}` });
     await countInput.fill("3");
-    await page.getByRole("button", { name: /Save progress/ }).click();
-    await expect(page.getByText(/Counts saved|Recount saved/i)).toBeVisible({ timeout: 10_000 });
-    await page.getByRole("button", { name: "Submit counts" }).click();
-    await expect(page.getByText(/Stock count submitted for approval/i)).toBeVisible({
-      timeout: 15_000,
-    });
+    await countInput.press("Enter");
+    await expect(page.getByText("All counted quantities match.")).toBeVisible();
+    await page.getByRole("button", { name: "Send for review" }).click();
+    await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
+
+  });
+
+  test("mobile shelf counts keep digits on the same item, preserve skips and refer unexplained differences", async ({ request, page }) => {
+    const admin = await login(request, "shravan.joaheer");
+    const operator = await login(request, "operator01");
+    const headers = { Authorization: `Bearer ${operator.token}` };
+    const suffix = Date.now();
+    const items = [];
+    for (const label of ["A", "B", "C"]) {
+      items.push(await createStockedItem(request, { adminToken: admin.token, operatorToken: operator.token,
+        name: `E2E Mobile ${label} ${suffix}`, quantity: 13 }));
+    }
+    const created = await startStocktakeSession(request, operator.token, { itemIds: items.map((item) => item.id) });
+    const { session } = await apiJson(created);
+    await injectStaffSession(page, operator.token);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${STAFF_BASE}/inventory`);
+    await page.getByRole("combobox", { name: "Inventory section" }).selectOption("count");
+    await showStockCount(page, session.id);
+    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    const qty = (index) => page.getByRole("textbox", { name: `Shelf quantity for ${items[index].item_name}` });
+    await qty(0).pressSequentially("12");
+    await expect(qty(0)).toHaveValue("12");
+    await page.getByRole("button", { name: "Save & next" }).click();
+    await expect(qty(1)).toBeVisible();
+    await page.getByRole("button", { name: "Skip for now" }).click();
+    await qty(2).fill("0");
+    await page.getByRole("button", { name: "Save & next" }).click();
+    await expect(qty(1)).toHaveValue("");
+    await page.getByRole("button", { name: "Review count" }).click();
+    await expect(page.getByText("2 counted · 1 skipped · 2 flagged")).toBeVisible();
+    await expect(page.getByText("You counted 12. Recorded balance 13. 1 fewer.")).toBeVisible();
+    await page.getByRole("button", { name: "Send for review" }).click();
+    await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
+    const result = await apiJson(await request.get(`${API_BASE}/inventory/stocktake/sessions/${session.id}`, { headers }));
+    expect(result.session.status).toBe("submitted");
+    expect(result.session.items.map((row) => row.physical_quantity)).toEqual([12, null, 0]);
+    expect(result.session.items.every((row) => row.live_quantity === 13)).toBeTruthy();
+    expect(result.session.items[1].left_unchanged).toBe(true);
+  });
+
+  test("desktop Enter advances and a resumed mobile recount targets only stock that moved", async ({ page, request }) => {
+    const admin = await login(request, "shravan.joaheer");
+    const operator = await login(request, "operator01");
+    const headers = { Authorization: `Bearer ${operator.token}` };
+    const options = { adminToken: admin.token, operatorToken: operator.token, quantity: 3 };
+    const a = await createStockedItem(request, { ...options, name: `E2E Recount A ${Date.now()}` });
+    const b = await createStockedItem(request, { ...options, name: `E2E Recount B ${Date.now()}` });
+    const created = await startStocktakeSession(request, operator.token, { itemIds: [a.id, b.id] });
+    const { session } = await apiJson(created);
+    await injectStaffSession(page, operator.token);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${STAFF_BASE}/inventory`);
+    await page.getByRole("tab", { name: "Stock Count" }).click();
+    await page.getByRole("combobox", { name: "Location" }).selectOption({ label: a.folder_name });
+    await page.getByRole("button", { name: "Resume count" }).click();
+    const first = page.getByRole("textbox", { name: `Shelf quantity for ${a.item_name}` });
+    const second = page.getByRole("textbox", { name: `Shelf quantity for ${b.item_name}` });
+    await first.fill("3");
+    await first.press("Enter");
+    await expect(second).toBeFocused();
+    await second.fill("10");
+    const receipt = await request.post(`${API_BASE}/inventory/items/${b.id}/ocs-actions`, { headers, data: {
+      action_type: "stock_in", quantity: 8, actual_batch_cost: 5, expiry_date: "2029-06-01",
+      supplier_name: "Test Supplier", received_date: new Date().toISOString().slice(0, 10),
+    } });
+    expect(receipt.ok(), await receipt.text()).toBeTruthy();
+    await second.press("Enter");
+    await page.getByRole("button", { name: "Open recount" }).click();
+    await expect(page.getByRole("heading", { name: "Recount 1 item" })).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(first).toHaveCount(0);
+    await expect(second).toHaveValue("");
+    await expect(page.getByLabel("New lot expiry")).toBeHidden();
+    await second.pressSequentially("10");
+    await page.getByRole("button", { name: "Save & next" }).click();
+    await expect(page.getByText("You counted 10. Recorded balance 11. 1 fewer.")).toBeVisible();
+    await page.getByRole("button", { name: "Send for review" }).click();
+    await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
+    const result = await apiJson(await request.get(`${API_BASE}/inventory/stocktake/sessions/${session.id}`, { headers }));
+    expect(result.session.items.find((line) => line.inventory_id === b.id).live_quantity).toBe(11);
   });
 
   test("a count shows an incoming shipment instead of a second lot", async ({ request, page }) => {
@@ -788,7 +863,10 @@ test.describe("Inventory workflow", () => {
     await page.getByRole("tab", { name: "Stock Count" }).click();
     await showStockCount(page, session.id);
     await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
-    await expect(page.getByText(/while you still have the box/i)).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByLabel("New lot expiry")).toBeHidden();
+    await page.getByRole("button", { name: "Review count" }).click();
+    await expect(page.getByText("You counted 9. Recorded balance 4. 5 more.")).toBeVisible();
+    await page.getByText("Add known details (optional)").click();
     await expect(page.getByLabel("New lot expiry")).toBeVisible();
 
     const submitted = await request.post(`${API_BASE}/inventory/stocktake/sessions/${session.id}/submit`, {
@@ -1806,6 +1884,12 @@ test.describe("Inventory workflow", () => {
 
   test("stock count requires a chosen scope and confirms full-catalogue sessions", async ({ request, page }) => {
     const operator = await login(request, "operator01");
+    const headers = { Authorization: `Bearer ${operator.token}` };
+    const list = await apiJson(await request.get(`${API_BASE}/inventory/stocktake/sessions`, { headers }));
+    for (const active of list.sessions.filter((entry) => !entry.owner_doctor_id && ["draft", "in_progress", "recount_required", "submitted", "approved"].includes(entry.status))) {
+      const cancelled = await request.post(`${API_BASE}/inventory/stocktake/sessions/${active.id}/cancel`, { headers });
+      expect(cancelled.ok(), await cancelled.text()).toBeTruthy();
+    }
     await injectStaffSession(page, operator.token);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);

@@ -1885,6 +1885,7 @@ function previewStocktakeScope({ folderId = null, itemIds = [], ownerDoctorId = 
     owner_doctor_id: ownerDoctorId ? Number(ownerDoctorId) : null,
     item_count: fingerprint.item_count,
     scope_token: fingerprint.scope_token,
+    open_session: findOverlappingOpenStocktake(items),
   };
 }
 
@@ -1991,7 +1992,17 @@ function createStocktakeSession({
   return getStocktakeSession(sessionId, { role: "operator" });
 }
 
-function serializeStocktakeSession(session, { role = "", revealSystem = false } = {}) {
+function countedReviewToken(items) {
+  const values = items.map((line) => [
+    line.id, line.physical_quantity, line.expected_row_version, line.conflict_status, Number(line.left_unchanged || 0),
+    line.shortage_reason, line.shortage_unit_cost, line.surplus_expiry_date, line.surplus_is_non_expiring,
+    line.surplus_supplier_name, line.surplus_received_date, line.surplus_unit_cost,
+  ])
+    .sort((a, b) => a[0] - b[0]);
+  return crypto.createHash("sha256").update(JSON.stringify(values)).digest("hex");
+}
+
+function serializeStocktakeSession(session, { role = "", revealSystem = false, reviewCounted = false } = {}) {
   const allowedReveal = canRevealStocktakeSystem(session, { role });
   const showSystem = allowedReveal;
   void revealSystem;
@@ -2017,9 +2028,13 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false } 
       const physicalQty = row.physical_quantity == null ? null : Number(row.physical_quantity);
       const varianceQty = physicalQty == null ? 0 : physicalQty - expectedQty;
       const pendingQty = Number(pending.quantity || 0);
-      const needsNewLot = counted && varianceQty > pendingQty;
-      const deliveryInCount = counted && varianceQty > 0 && pendingQty > 0;
-      const needsShortage = counted && varianceQty < 0;
+      const moved = counted && (expectedQty !== Number(row.live_quantity) ||
+        (row.expected_row_version && Number(row.expected_row_version) !== Number(row.live_row_version)));
+      const stale = row.conflict_status === "recount_required" ||
+        (moved && ["draft", "in_progress", "recount_required"].includes(session.status));
+      const needsNewLot = counted && !stale && varianceQty > pendingQty;
+      const deliveryInCount = counted && !stale && varianceQty > 0 && pendingQty > 0;
+      const needsShortage = counted && !stale && varianceQty < 0;
       const showLot = showSystem || needsNewLot || deliveryInCount || needsShortage;
       const unbatchedGap = needsShortage
         ? unbatchedShortageQty(
@@ -2035,6 +2050,9 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false } 
       const unexplained = movementSince == null ? null : movementSince - explained;
       return {
         ...row,
+        ...(reviewCounted && counted ? { count_review: stale
+          ? { moved: true }
+          : { expected: expectedQty, difference: varianceQty } } : {}),
         counted,
         left_unchanged: leftUnchanged,
         system_quantity: showSystem ? Number(row.system_quantity || 0) : null,
@@ -2086,6 +2104,7 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false } 
   );
   return {
     ...session,
+    ...(reviewCounted ? { review_token: countedReviewToken(itemRows) } : {}),
     items,
     item_count: items.length,
     counted_count: counted,
@@ -2128,6 +2147,7 @@ function listStocktakeSessions() {
         f.name AS folder_name,
         d.full_name AS doctor_name,
         (SELECT COUNT(*) FROM inventory_stocktake_session_items si WHERE si.session_id = s.id) AS item_count,
+        (SELECT COUNT(*) FROM inventory_stocktake_session_items si WHERE si.session_id = s.id AND si.conflict_status = 'recount_required' AND si.left_unchanged = 0) AS conflict_count,
         (SELECT COUNT(*) FROM inventory_stocktake_session_items si WHERE si.session_id = s.id AND si.physical_quantity IS NOT NULL) AS counted_count,
         (SELECT COUNT(*) FROM inventory_stocktake_session_items si WHERE si.session_id = s.id AND COALESCE(si.left_unchanged, 0) = 1) AS left_unchanged_count,
         (SELECT COALESCE(SUM(ABS(si.variance)), 0) FROM inventory_stocktake_session_items si WHERE si.session_id = s.id) AS open_variance_qty,
@@ -2589,6 +2609,9 @@ function saveStocktakeCounts(sessionId, lines, userId) {
         .prepare("SELECT si.*, i.quantity, i.row_version FROM inventory_stocktake_session_items si JOIN inventory i ON i.id = si.inventory_id WHERE si.session_id = ? AND si.id = ?")
         .get(sessionId, line.id);
       if (!current) continue;
+      if (Object.hasOwn(line, "previous_physical_quantity") && current.physical_quantity !== line.previous_physical_quantity) {
+        throw HttpError(409, "Another operator saved this item. Check the latest quantity before saving again.");
+      }
       if (String(current.conflict_status || "") === "recount_required") {
         throw HttpError(
           409,
@@ -2700,6 +2723,11 @@ function recountStocktakeLines(sessionId, lines, userId) {
       }
       const liveQty = Number(current.quantity || 0);
       const physical = parsed.value;
+      if (physical - liveQty !== Number(current.variance)) {
+        db.prepare(`UPDATE inventory_stocktake_session_items SET shortage_reason = '', shortage_unit_cost = NULL,
+          shortage_doctor_id = NULL, surplus_expiry_date = NULL, surplus_is_non_expiring = 0,
+          surplus_unit_cost = NULL, surplus_supplier_name = '', surplus_received_date = NULL WHERE id = ?`).run(current.id);
+      }
       db.prepare(`
         UPDATE inventory_stocktake_session_items
         SET
@@ -2870,66 +2898,20 @@ function assertShortageReasons(items) {
   throw HttpError(400, `Mark the missing supply as wasted or expired: ${names.join(", ")}.`);
 }
 
-function submitStocktakeSession(sessionId, userId, { finishCounted = false } = {}) {
+function submitStocktakeSession(sessionId, userId, { finishCounted = false, reviewToken = null, reviewLines = [] } = {}) {
   const session = db.prepare("SELECT * FROM inventory_stocktake_sessions WHERE id = ?").get(Number(sessionId));
   if (!session) throw HttpError(404, "Stock count session not found.");
   if (!["draft", "in_progress", "recount_required"].includes(session.status)) {
     throw HttpError(409, "This session has already been submitted.");
   }
-  let notes = session.notes;
-  if (finishCounted) {
-    const counted = Number(
-      db
-        .prepare(`
-          SELECT COUNT(*) AS count
-          FROM inventory_stocktake_session_items
-          WHERE session_id = ? AND physical_quantity IS NOT NULL AND COALESCE(left_unchanged, 0) = 0
-        `)
-        .get(sessionId)?.count || 0,
-    );
-    if (counted < 1) {
-      throw HttpError(400, "Count at least one item, or cancel this count.");
-    }
-    const skipped = Number(
-      db
-        .prepare(`
-          SELECT COUNT(*) AS count
-          FROM inventory_stocktake_session_items
-          WHERE session_id = ? AND physical_quantity IS NULL AND COALESCE(left_unchanged, 0) = 0
-        `)
-        .get(sessionId)?.count || 0,
-    );
-    if (skipped > 0) {
-      db.prepare(`
-        UPDATE inventory_stocktake_session_items
-        SET
-          left_unchanged = 1,
-          conflict_status = '',
-          conflict_reason = '',
-          updated_at = CURRENT_TIMESTAMP
-        WHERE session_id = ? AND physical_quantity IS NULL AND COALESCE(left_unchanged, 0) = 0
-      `).run(sessionId);
-      notes = appendStocktakeNote(
-        notes,
-        `Finished with ${counted} of ${counted + skipped} items. ${skipped} were not counted and were left unchanged.`,
-      );
-    }
+  const items = db.prepare("SELECT * FROM inventory_stocktake_session_items WHERE session_id = ?").all(sessionId);
+  if (reviewToken != null && reviewToken !== countedReviewToken(items)) {
+    throw HttpError(409, "This count changed. Review the updated totals before sending.");
   }
-  const missing = Number(
-    db
-      .prepare(`
-        SELECT COUNT(*) AS count
-        FROM inventory_stocktake_session_items
-        WHERE session_id = ? AND physical_quantity IS NULL AND COALESCE(left_unchanged, 0) = 0
-      `)
-      .get(sessionId)?.count || 0,
-  );
-  if (missing > 0) {
-    throw HttpError(400, "Count every line before submitting the session.");
-  }
-  const items = db
-    .prepare("SELECT * FROM inventory_stocktake_session_items WHERE session_id = ?")
-    .all(sessionId);
+  const remaining = items.filter((line) => !line.left_unchanged && line.physical_quantity == null).length;
+  const counted = items.filter((line) => !line.left_unchanged && line.physical_quantity != null).length;
+  if (finishCounted && !counted) throw HttpError(400, "Count at least one item, or cancel this count.");
+  if (remaining && !finishCounted) throw HttpError(400, "Count every line before submitting the session.");
   const openConflicts = items.filter(
     (row) => String(row.conflict_status || "") === "recount_required" && Number(row.left_unchanged || 0) !== 1,
   );
@@ -2957,17 +2939,24 @@ function submitStocktakeSession(sessionId, userId, { finishCounted = false } = {
     error.session = getStocktakeSession(sessionId, { role: "operator" });
     throw error;
   }
-  assertShortageReasons(items);
-  db.prepare(`
-    UPDATE inventory_stocktake_sessions
-    SET
-      status = 'submitted',
-      notes = ?,
-      submitted_at = CURRENT_TIMESTAMP,
-      submitted_by_user_id = ?,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(notes, userId, sessionId);
+  // The guided review explicitly hands unresolved differences to admin. Older clients
+  // keep their original submission contract. Actual adjustments always require classification.
+  if (reviewToken == null) assertShortageReasons(items);
+  db.transaction(() => {
+    if (reviewToken != null && reviewLines.length) persistStocktakeNewLots(sessionId, reviewLines);
+    let notes = session.notes;
+    if (remaining) {
+      db.prepare(`
+        UPDATE inventory_stocktake_session_items SET left_unchanged = 1, updated_at = CURRENT_TIMESTAMP
+        WHERE session_id = ? AND physical_quantity IS NULL AND COALESCE(left_unchanged, 0) = 0
+      `).run(sessionId);
+      notes = appendStocktakeNote(notes, `Finished with ${counted} of ${counted + remaining} items. ${remaining} were not counted and were left unchanged.`);
+    }
+    db.prepare(`
+      UPDATE inventory_stocktake_sessions SET status = 'submitted', notes = ?, submitted_at = CURRENT_TIMESTAMP,
+        submitted_by_user_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(notes, userId, sessionId);
+  })();
   return getStocktakeSession(sessionId, { role: "operator" });
 }
 

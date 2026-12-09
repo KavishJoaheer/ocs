@@ -5390,3 +5390,49 @@ test("older pending deliveries and counts remain visible beyond 100 completed re
   assert.equal(stock.data.tab_summaries.shipments.pending_lines - beforeStats.pending_lines, 2);
   assert.equal(stock.data.tab_summaries.shipments.invalid_excluded_lines - beforeStats.invalid_excluded_lines, 2);
 });
+
+test("a reviewed partial count protects blanks, detects movement and refers an unexplained shortage", async () => {
+  const moved = insertOcsItem({ name: `Review moved ${Date.now()}`, qty: 3 });
+  const untouched = insertOcsItem({ name: `Review skipped ${Date.now()}`, qty: 7 });
+  const created = await startStocktakeSession({ item_ids: [moved, untouched] });
+  const session = created.data.session;
+  const path = `/api/inventory/stocktake/sessions/${session.id}`;
+  const line = session.items.find((item) => item.inventory_id === moved);
+  const readReview = async () => (await api("GET", path + "?review_counted=1", { token: operatorToken })).data.session;
+  const send = async (review) => api("POST", path + "/submit", { token: operatorToken, body: {
+    finish_counted: true, review_token: review.review_token,
+  } });
+  const count = (qty) => api("PATCH", path, { token: operatorToken, body: { lines: [{ id: line.id, physical_quantity: qty }] } });
+  await count(9);
+  const first = await readReview();
+  assert.deepEqual(first.items.find((item) => item.id === line.id).count_review, { expected: 3, difference: 6 });
+  assert.equal(first.items.find((item) => item.inventory_id === untouched).count_review, undefined);
+  await count(10);
+  assert.equal((await send(first)).status, 409);
+  await api("POST", `/api/inventory/items/${moved}/ocs-actions`, {
+    token: operatorToken, body: { action_type: "stock_in", quantity: 8, expiry_date: "2029-06-01" },
+  });
+  const movedReview = await readReview();
+  const changed = movedReview.items.find((row) => row.id === line.id);
+  assert.deepEqual(changed.count_review, { moved: true });
+  assert.equal(changed.needs_new_lot, false);
+  const blocked = await send(movedReview);
+  assert.equal(blocked.status, 409);
+  const conflicted = blocked.data.session.items.find((row) => row.id === line.id);
+  assert.equal(blocked.data.session.items.find((row) => row.inventory_id === untouched).left_unchanged, false);
+  await api("POST", path + "/recount", { token: operatorToken, body: { lines: [{
+    id: line.id, physical_quantity: 10, conflict_detected_at: conflicted.conflict_detected_at, expected_row_version: conflicted.live_row_version,
+  }] } });
+  const fresh = await readReview();
+  assert.deepEqual(fresh.items.find((row) => row.id === line.id).count_review, { expected: 11, difference: -1 });
+  const sent = await send(fresh);
+  assert.equal(sent.status, 200);
+  assert.equal(sent.data.session.status, "submitted");
+  assert.equal(sent.data.session.items.find((row) => row.inventory_id === untouched).left_unchanged, true);
+  const approved = await api("POST", path + "/review", { token: adminToken, body: { decision: "approved" } });
+  assert.equal(approved.data.session.status, "approved");
+  const apply = await api("POST", path + "/apply", { token: adminToken });
+  assert.equal(apply.status, 400);
+  assert.match(apply.data.error, /wasted or expired/i);
+  assert.equal(db.prepare("SELECT quantity FROM inventory WHERE id = ?").get(moved).quantity, 11);
+});
