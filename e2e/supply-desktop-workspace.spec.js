@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 const API = `http://127.0.0.1:${process.env.E2E_API_PORT || "3001"}/api`;
 const STAFF = `http://127.0.0.1:${process.env.E2E_STAFF_PORT || "4173"}`;
 async function json(response) { expect(response.ok(), await response.text()).toBeTruthy(); return response.json(); }
-async function prepare(request) {
+async function prepare(request, { acceptedQuantity = 3 } = {}) {
   const doctor = await json(await request.post(`${API}/auth/login`, { data: { username: "arun.dharee", password: "Welcome@123" } }));
   const operator = await json(await request.post(`${API}/auth/login`, { data: { username: "operator01", password: "Welcome@123" } }));
   const oh = { Authorization: `Bearer ${operator.token}` }, dh = { Authorization: `Bearer ${doctor.token}` };
@@ -21,7 +21,7 @@ async function prepare(request) {
     return (await json(await request.post(`${API}/restock-requests`, { headers: dh, data: { collection_date: collection, note: `${prefix}: ${note}`, items: lines } }))).request;
   }
   const pending = await create("waiting for acceptance");
-  const accepted = await create("pack to prepare", [{ inventory_id: items[0].id, quantity: 3 }]);
+  const accepted = await create("pack to prepare", [{ inventory_id: items[0].id, quantity: acceptedQuantity }]);
   await json(await request.patch(`${API}/restock-requests/${accepted.id}`, { headers: oh, data: { status: "accepted" } }));
   async function complete() {
     const completed = await create("collected pack", [{ inventory_id: items[1].id, quantity: 2 }]);
@@ -73,6 +73,12 @@ for (const width of [1280,1440,1920]) {
     const response=page.waitForResponse(next=>next.url().includes(`/restock-requests/${fixture.pending.id}`)&&next.request().method()==="PATCH");
     await row.getByRole("button",{name:"Accept & prepare",exact:true}).click(); expect((await response).ok()).toBeTruthy(); const pack = page.getByRole("dialog", { name: `Fulfil request #${fixture.pending.id}`, exact: true });
     await expect(pack.getByRole("button", { name: "Pack all reserved items" })).toBeVisible();
+    await expect(pack.getByRole("button", { name: "Mark supply ready" })).toBeVisible();
+    await expect(pack.getByRole("region", { name: "Stock shortages" })).toHaveCount(0);
+    await expect(pack.getByRole("button", { name: "Save packing draft" })).toBeHidden();
+    await pack.getByText("More packing options", { exact: true }).click();
+    await expect(pack.getByRole("button", { name: "Save packing draft" })).toBeVisible();
+    await expect(pack.getByRole("button", { name: "Adjust picked quantities" })).toBeVisible();
     await pack.getByRole("button", { name: "Close dialog", exact: true }).click();
     await expect(row.getByRole("button", { name: "Prepare pack" })).toBeVisible();
     for(let i=0;i<tabs.length;i++) expect((await page.getByRole("button",{name:tabs[i]}).boundingBox()).x).toBeCloseTo(before[i],0);
@@ -110,17 +116,22 @@ test("doctor desktop creation supports keyboard selection and history stays comp
 });
 
 test("operator preparation retries a failed load and preserves picking and collection",async({page,request})=>{
-  const fixture=await prepare(request); await open(page,fixture.operator,"/supply-requests?queue=pick_today");
+  const fixture=await prepare(request, { acceptedQuantity: 22 }); await open(page,fixture.operator,"/supply-requests?queue=pick_today");
   let attempted=0; await page.route(`**/api/restock-requests/${fixture.accepted.id}/fulfilment`,async route=>{if(route.request().method()==="GET"&&attempted++===0)await route.fulfill({status:503,contentType:"application/json",body:JSON.stringify({error:"Pack unavailable. Please retry."})});else await route.continue();});
   await page.getByLabel("Search current supply queue").fill(`#${fixture.accepted.id}`); await page.getByRole("button",{name:"Prepare pack",exact:true}).click();
   const modal=page.getByRole("dialog",{name:`Fulfil request #${fixture.accepted.id}`,exact:true}); await expect(modal.getByRole("alert")).toContainText("Pack unavailable"); await expect(modal.getByRole("button",{name:"Mark supply ready",exact:true})).toHaveCount(0);
-  await modal.getByRole("button",{name:"Retry",exact:true}).click(); await expect(modal.getByText(fixture.items[0].item_name,{exact:true})).toBeVisible();
-  await expect(modal.getByRole("columnheader",{name:"Requested",exact:true})).toBeVisible(); await expect(modal.getByRole("columnheader",{name:"Shortage",exact:true})).toBeVisible();
+  await modal.getByRole("button",{name:"Retry",exact:true}).click();
+  const shortage = modal.getByRole("region", { name: "Stock shortages" });
+  await expect(shortage).toContainText(fixture.items[0].item_name);
+  await expect(shortage).toContainText("22 requested · 20 reserved");
+  await expect(shortage.getByRole("button", { name: "Refresh reservations" })).toBeVisible();
+  await expect(modal.getByRole("columnheader",{name:"Requested",exact:true})).toBeVisible();
+  await expect(modal.getByRole("columnheader",{name:"Available",exact:true})).toBeVisible();
   expect((await modal.boundingBox()).width).toBeLessThanOrEqual(1100);
   await expect(modal.getByLabel(`Picked quantity for ${fixture.items[0].item_name}`)).toHaveCount(0);
   await modal.getByRole("button", { name: "Pack all reserved items" }).click();
   const packed = modal.getByLabel(`Packed quantity for ${fixture.items[0].item_name}`);
-  await expect(packed).toHaveValue("3");
+  await expect(packed).toHaveValue("20");
   await packed.fill("2");
   const approve = modal.getByRole("button", { name: "Approve partial & mark ready", exact: true });
   await expect(approve).toBeDisabled();
@@ -128,6 +139,7 @@ test("operator preparation retries a failed load and preserves picking and colle
   await approve.click(); await expect(modal).toBeHidden();
   expect((await json(await request.get(`${API}/restock-requests/${fixture.accepted.id}`,{headers:fixture.oh}))).request.status).toBe("ready");
   await page.getByRole("button",{name:/^Awaiting pickup/}).click();
+  await expect(page.getByRole("button", { name: "Confirm handover", exact: true })).toBeVisible();
   await page.getByRole("article", { name: `Supply request ${fixture.accepted.id}`, exact: true }).getByRole("button", { name: "Reschedule pickup" }).click();
   const detail = page.getByRole("dialog", { name: `Request #${fixture.accepted.id}`, exact: true });
   const pickupDate = detail.getByLabel("New pickup date");

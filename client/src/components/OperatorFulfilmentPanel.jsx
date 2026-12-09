@@ -77,7 +77,6 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
     return withOperationalOverride(user, payload, overrideReason || request?.__overrideReason || "");
   }
 
-  const hasShortage = Boolean(detail?.has_shortage);
   const linkageRequired =
     Boolean(request?.linkage_required)
     || Boolean(request?.reconciliation_required)
@@ -98,6 +97,8 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
       }),
     [detail, lines],
   );
+  const shortages = summary.filter((line) => qty(line.reserved_quantity) < qty(line.requested_quantity));
+  const hasShortage = shortages.length > 0;
   const packIsPartial = summary.some((line) => line.fulfilled_quantity < qty(line.requested_quantity));
   const hasPackedItems = summary.some((line) => line.fulfilled_quantity > 0);
   const validQuantities = summary.every((line) =>
@@ -276,22 +277,41 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
             </p>
           ) : null}
           {hasShortage ? (
-            <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <div>
-                Shortages are outstanding. Resolve after new stock arrives, or approve a partial fulfilment with a
-                reason before marking ready.
-              </div>
-            </div>
+            <section aria-label="Stock shortages" className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+              <h3 className="flex items-center gap-2 font-semibold">
+                <AlertTriangle aria-hidden="true" className="size-4 shrink-0" /> Stock shortages
+              </h3>
+              <ul className="mt-2 divide-y divide-amber-200">
+                {shortages.map((line) => (
+                  <li key={line.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-1.5">
+                    <span className="min-w-0 break-words font-medium">{line.item_name}</span>
+                    <span className="font-semibold tabular-nums">{qty(line.requested_quantity)} requested · {qty(line.reserved_quantity)} reserved</span>
+                  </li>
+                ))}
+              </ul>
+              {!fulfilmentLocked ? (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <p className="max-w-lg">Approve a partial pack with a reason, or refresh reservations after new stock arrives.</p>
+                  <button
+                    type="button"
+                    disabled={saving || overrideBlocked}
+                    onClick={() => save({ refresh: true })}
+                    className="min-h-11 rounded-xl border border-amber-300 bg-white px-3 font-semibold disabled:opacity-50"
+                  >
+                    Refresh reservations
+                  </button>
+                </div>
+              ) : null}
+            </section>
           ) : null}
           {!fulfilmentLocked ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-sm text-slate-600">Check the batches and enter the quantities you packed.</p>
+              <p className="text-sm text-slate-600">Check the batches against the physical pack before recording quantities.</p>
               <button
                 type="button"
                 disabled={saving || !summary.some((line) => qty(line.reserved_quantity) > 0)}
                 onClick={packReservedItems}
-                className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50"
+                className="min-h-11 w-full rounded-xl bg-[#17626a] px-4 text-sm font-semibold text-white disabled:opacity-50 sm:w-auto"
               >
                 Pack all reserved items
               </button>
@@ -305,8 +325,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                   <th className="px-3 py-2 text-left">Item</th>
                   <th className="px-3 py-2 text-right">Requested</th>
                   <th className="px-3 py-2 text-right">Reserved</th>
-                  <th className="px-3 py-2 text-right" title={ATP_HELP_TEXT}>Available</th>
-                  <th className="px-3 py-2 text-right">Shortage</th>
+                  {hasShortage ? <th className="px-3 py-2 text-right" title={ATP_HELP_TEXT}>Available</th> : null}
                   {showPicked ? <th className="px-3 py-2 text-right">Picked</th> : null}
                   <th className="px-3 py-2 text-right">Packed</th>
                 </tr>
@@ -326,15 +345,14 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">{qty(line.requested_quantity)}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{qty(line.reserved_quantity)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{qty(line.available_to_promise)}</td>
-                    <td className={`px-3 py-2 text-right tabular-nums ${qty(line.shortage_quantity) > 0 ? "text-rose-700" : "text-slate-600"}`}>{qty(line.shortage_quantity)}</td>
+                    {hasShortage ? <td className="px-3 py-2 text-right tabular-nums">{qty(line.available_to_promise)}</td> : null}
                     {showPicked ? <td className="px-3 py-2 text-right">
                       <input
                         type="number"
                         aria-label={`Picked quantity for ${line.item_name}`}
                         min="0"
                         disabled={fulfilmentLocked || saving}
-                        className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
+                        className="min-h-11 w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
                         value={qty(line.picked_quantity)}
                         onChange={(event) =>
                           setLines((current) =>
@@ -358,7 +376,7 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
                         min="0"
                         disabled={fulfilmentLocked || saving}
                         max={line.reserved_quantity}
-                        className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
+                        className="min-h-11 w-16 rounded-lg border border-slate-200 px-2 py-1 text-right disabled:bg-slate-100"
                         value={qty(line.fulfilled_quantity)}
                         onChange={(event) => updatePackedQuantity(line.id, event.target.value)}
                       />
@@ -370,61 +388,67 @@ export default function OperatorFulfilmentPanel({ request, open, onClose, onUpda
           </div>
 
           {fulfilmentLocked ? null : (
-            <>
-          {!validQuantities ? (
-            <p className="text-sm text-rose-700" role="alert">Use whole quantities within the reservation. Every packed unit must also be picked.</p>
-          ) : null}
-          {packIsPartial && hasPackedItems ? (
-            <label className="block text-sm font-semibold text-slate-700">
-              Reason for partial fulfilment
-              <textarea
-                value={partialReason}
-                onChange={(event) => setPartialReason(event.target.value)}
-                disabled={saving}
-                placeholder="Enter at least 10 characters"
-                className="mt-1 block w-full rounded-2xl border border-slate-200 px-3 py-2 text-sm font-normal"
-                rows={2}
-              />
-            </label>
-          ) : null}
-
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              aria-pressed={showPicked}
-              disabled={saving}
-              onClick={() => setShowPicked(!showPicked)}
-              className="min-h-11 rounded-xl px-3 text-xs font-semibold text-slate-700"
-            >
-              {showPicked ? "Hide picked quantities" : "Adjust picked quantities"}
-            </button>
-            <button
-              type="button"
-              disabled={saving || overrideBlocked}
-              onClick={() => save({ refresh: true })}
-              className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
-            >
-              Refresh reservations
-            </button>
-            <button
-              type="button"
-              disabled={saving || overrideBlocked || !validQuantities}
-              onClick={() => save()}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700"
-            >
-              Save packing draft
-            </button>
-            <button
-              type="button"
-              disabled={saving || overrideBlocked || !canMarkReady}
-              onClick={markReady}
-              className="inline-flex items-center gap-1 rounded-xl bg-[#2d8f98] px-3 py-2 text-xs font-bold text-white"
-            >
-              <CheckCircle2 className="size-3.5" />
-              {packIsPartial && hasPackedItems ? "Approve partial & mark ready" : "Mark supply ready"}
-            </button>
-          </div>
-            </>
+            <div className="grid gap-3 border-t border-slate-200 pt-3">
+              {!validQuantities ? (
+                <p className="text-sm text-rose-700" role="alert">Use whole quantities within the reservation. Every packed unit must also be picked.</p>
+              ) : null}
+              {packIsPartial && hasPackedItems ? (
+                <label className="block text-sm font-semibold text-slate-700">
+                  Reason for partial fulfilment
+                  <textarea
+                    value={partialReason}
+                    onChange={(event) => setPartialReason(event.target.value)}
+                    disabled={saving}
+                    placeholder="Enter at least 10 characters"
+                    className="mt-1 block w-full rounded-2xl border border-slate-200 px-3 py-2 text-sm font-normal"
+                    rows={2}
+                  />
+                </label>
+              ) : null}
+              <button
+                type="button"
+                disabled={saving || overrideBlocked || !canMarkReady}
+                onClick={markReady}
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#17626a] px-4 text-sm font-bold text-white disabled:opacity-50 sm:w-auto sm:justify-self-end"
+              >
+                <CheckCircle2 aria-hidden="true" className="size-4" />
+                {packIsPartial && hasPackedItems ? "Approve partial & mark ready" : "Mark supply ready"}
+              </button>
+              <details key={request?.id} className="rounded-xl border border-slate-200 px-3">
+                <summary className="min-h-11 cursor-pointer py-2.5 text-sm font-semibold text-slate-700">
+                  More packing options
+                </summary>
+                <div className="flex flex-wrap gap-2 pb-3">
+                  <button
+                    type="button"
+                    disabled={saving || overrideBlocked || !validQuantities}
+                    onClick={() => save()}
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50"
+                  >
+                    Save packing draft
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={showPicked}
+                    disabled={saving}
+                    onClick={() => setShowPicked(!showPicked)}
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50"
+                  >
+                    {showPicked ? "Hide picked quantities" : "Adjust picked quantities"}
+                  </button>
+                  {!hasShortage ? (
+                    <button
+                      type="button"
+                      disabled={saving || overrideBlocked}
+                      onClick={() => save({ refresh: true })}
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-semibold text-slate-700 disabled:opacity-50"
+                    >
+                      Refresh reservations
+                    </button>
+                  ) : null}
+                </div>
+              </details>
+            </div>
           )}
         </div>
       )}
