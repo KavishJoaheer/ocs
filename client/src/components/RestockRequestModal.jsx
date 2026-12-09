@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Plus, Search, X } from "lucide-react";
 import toast from "react-hot-toast";
 import ConfirmDialog from "./ConfirmDialog.jsx";
@@ -45,6 +45,7 @@ export default function RestockRequestModal({
   const [note, setNote] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
   const [baseline, setBaseline] = useState("");
+  const searchInputRef = useRef(null);
 
   const collectionOptions = useMemo(() => {
     const days = getValidCollectionDays(4);
@@ -161,6 +162,7 @@ export default function RestockRequestModal({
         ocs_available: catalogAvailable(catalogItem),
       },
     ]);
+    searchInputRef.current?.focus();
     setSearchQuery("");
     setSuggestionsOpen(false);
   }
@@ -239,13 +241,19 @@ export default function RestockRequestModal({
     >
       <div className="supply-compose-body flex flex-col gap-4">
         <div className="supply-compose-items flex flex-col gap-4">
-        <div className="relative">
+        <div
+          className="relative"
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setSuggestionsOpen(false);
+          }}
+        >
           <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
             Add item
           </label>
           <div className="relative mt-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
             <input
+              ref={searchInputRef}
               type="text"
               aria-label="Search OCS stock by name"
               value={searchQuery}
@@ -254,7 +262,6 @@ export default function RestockRequestModal({
                 setSuggestionsOpen(true);
               }}
               onFocus={() => setSuggestionsOpen(true)}
-              onBlur={() => setTimeout(() => setSuggestionsOpen(false), 120)}
               placeholder="Search OCS stock by name"
               className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-3 text-sm outline-none focus:border-[#4FB8B3]"
             />

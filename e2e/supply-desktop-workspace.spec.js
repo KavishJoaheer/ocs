@@ -90,10 +90,16 @@ test("doctor desktop creation supports keyboard selection and history stays comp
   const fixture=await prepare(request); const completed=await fixture.complete(); await open(page,fixture.doctor,"/inventory?context=my");
   await page.getByRole("link",{name:"Request restock",exact:true}).click(); const modal=page.getByRole("dialog",{name:"Request Supply from OCS",exact:true});
   const search=modal.getByLabel("Search OCS stock by name"); await search.fill("Abdominal tapping"); await expect(modal.getByText("No matching stock items. Try another name.")).toBeVisible();
-  await search.fill(fixture.items[0].item_name); const option=modal.getByRole("button",{name:new RegExp(fixture.items[0].item_name)}); await option.focus(); await page.keyboard.press("Enter");
+  await search.fill(fixture.items[0].item_name);
+  const option = modal.getByRole("button", { name: new RegExp(fixture.items[0].item_name) });
+  await search.press("Tab");
+  await expect(option).toBeFocused();
+  await option.press("Enter");
+  await expect(search).toBeFocused();
   await modal.getByLabel(`Quantity for ${fixture.items[0].item_name}`, { exact: true }).fill("4");
   await search.fill(fixture.items[1].item_name);
   await modal.getByRole("button", { name: new RegExp(fixture.items[1].item_name) }).click();
+  await expect(search).toBeFocused();
   await modal.getByLabel(`Quantity for ${fixture.items[1].item_name}`, { exact: true }).fill("2");
   const pickup = modal.getByLabel("Target collection day");
   const defaultDate = await pickup.inputValue();
