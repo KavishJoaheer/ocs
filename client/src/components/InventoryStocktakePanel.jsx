@@ -94,6 +94,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const [rejectReason, setRejectReason] = useState("");
   const [lastSavedAt, setLastSavedAt] = useState("");
   const [applying, setApplying] = useState(false);
+  const [baselineOpen, setBaselineOpen] = useState(false);
   const bagDoctors = useMemo(
     () => (Array.isArray(doctors) ? doctors.filter((doctor) => doctor?.id) : []),
     [doctors],
@@ -358,6 +359,23 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     }
   }
 
+  async function setOpeningBalance() {
+    if (!active?.can_set_opening_balance || applying) return;
+    setApplying(true);
+    try {
+      const { session } = await api.post(`/inventory/stocktake/sessions/${active.id}/opening-balance`, { confirm: true });
+      setActive(session);
+      setReviewMismatchesOnly(false);
+      setBaselineOpen(false);
+      toast.success("Warehouse opening balance recorded.");
+      await onApplied?.();
+    } catch (error) {
+      toast.error(error.message || "Could not record the opening balance.");
+    } finally {
+      setApplying(false);
+    }
+  }
+
   async function exportSession() {
     if (!active) return;
     try {
@@ -424,7 +442,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const recordMessage = {
     cancelled: "This count was cancelled. It made no changes to stock.",
     rejected: "The administrator rejected this count. It made no changes to stock.",
-    applied: "This count has been recorded in stock.",
+    applied: active?.opening_balance_applied ? "Warehouse opening balance recorded. All quantity differences from this count are closed." : "This count has been recorded in stock.",
     submitted: "Sent to the administrator for review.",
     approved: "Approved. The administrator can now record the differences.",
   }[active?.status];
@@ -582,6 +600,8 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         {recordMessage && <p className="text-sm text-slate-800">{recordMessage}</p>}
         {active.status === "rejected" && active.review_reason && <p className="text-sm text-slate-600">{active.review_reason}</p>}
         <div className="flex flex-wrap gap-2">
+          {canReview && active.can_set_opening_balance && <button type="button" className={primary}
+            disabled={applying || saving || detailsDirty} onClick={() => setBaselineOpen(true)}>Set warehouse opening balance</button>}
           {canCount && <button type="button" disabled={saving} className={primary} onClick={() => leaveRecord({ newCount: true })}><Plus className="size-4" />New stock count</button>}
           <button type="button" disabled={saving} className={secondary} onClick={() => leaveRecord({})}>All counts</button>
         </div>
@@ -590,7 +610,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           {showRecord ? "Hide count details" : "View count details"}
         </button>}
       </div>}
-      {active?.status === "submitted" && canReview && (!shortageReady || !surplusLotsReady) ? <p className="mb-3 text-sm font-semibold text-amber-800">Review the outstanding differences before recording stock.</p> : null}
+      {active?.status === "submitted" && !active.can_set_opening_balance && canReview && (!shortageReady || !surplusLotsReady) ? <p className="mb-3 text-sm font-semibold text-amber-800">Review the outstanding differences before recording stock.</p> : null}
 
       {recountRequired && !canEditCounts ? (
         <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
@@ -622,7 +642,9 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           {sheetQueryText && !visibleRows.length ? (
             <p className="text-sm text-slate-500">No items match this search.</p>
           ) : null}
-          {submitted ? (
+          {active.opening_balance_applied ? (
+            <p className="text-sm text-slate-700">{active.discrepancy_count} differences were resolved when the opening balance was set. The original quantities are shown below.</p>
+          ) : submitted ? (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
               <p>
                 A good count matches expected: last official count plus recorded stock in or out since then.
@@ -923,6 +945,17 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         </div>
       ) : null}
     </SectionCard>
+    <ConfirmDialog
+      open={baselineOpen && Boolean(active?.can_set_opening_balance)}
+      onClose={() => setBaselineOpen(false)}
+      onConfirm={setOpeningBalance}
+      title="Set the warehouse opening balance?"
+      description={`Use the ${countedNow} physical quantities in count #${active?.id} and close its ${active?.discrepancy_count ?? 0} differences. Extra units will be held for batch verification. The original count stays in history.`}
+      confirmLabel="Set opening balance"
+      cancelLabel="Back to count"
+      tone="primary"
+      busy={applying}
+    />
     <ConfirmDialog
       open={cancelOpen}
       onClose={() => setCancelOpen(false)}

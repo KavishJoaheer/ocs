@@ -9,6 +9,7 @@ const { isEnvTrue } = require("./envFlags");
 const { availableToPromise, consumeAvailableFefo, listImpactedActiveRequests, reduceReservationsForCorrection, reservedQuantityForItem } = require("./restockFulfilment");
 const { decorateInventoryItems } = require("./inventoryStockState");
 const { resolveAuditActor, isAutomatedMovementMeta } = require("./auditActor");
+const { BASELINE_HOLD_REASON, recordQuarantineEvent } = require("./inventoryQuarantine");
 const { isValidIsoCalendarDate } = require("./calendarDate");
 const { recordMovementAllocations } = require("./inventoryMovementAllocations");
 const { applyKnownCostToUnpricedDoctorBags } = require("./doctorBagCatalogueSync");
@@ -2002,7 +2003,16 @@ function countedReviewToken(items) {
   return crypto.createHash("sha256").update(JSON.stringify(values)).digest("hex");
 }
 
+// This approval applies only to the full warehouse count submitted on 9 December 2026.
+const WAREHOUSE_BASELINE_TRANSACTION = "ST-32-OPENING";
+
+function isWarehouseBaselineCount(session) {
+  return session?.id === 32 && session.scope === "ocs" && session.folder_id == null &&
+    session.owner_doctor_id == null && String(session.created_at).slice(0, 10) === "2026-12-09";
+}
+
 function serializeStocktakeSession(session, { role = "", revealSystem = false, reviewCounted = false } = {}) {
+  const baselineApplied = session.applied_transaction_id === WAREHOUSE_BASELINE_TRANSACTION;
   const allowedReveal = canRevealStocktakeSystem(session, { role });
   const showSystem = allowedReveal;
   void revealSystem;
@@ -2032,9 +2042,9 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false, r
         (row.expected_row_version && Number(row.expected_row_version) !== Number(row.live_row_version)));
       const stale = row.conflict_status === "recount_required" ||
         (moved && ["draft", "in_progress", "recount_required"].includes(session.status));
-      const needsNewLot = counted && !stale && varianceQty > pendingQty;
-      const deliveryInCount = counted && !stale && varianceQty > 0 && pendingQty > 0;
-      const needsShortage = counted && !stale && varianceQty < 0;
+      const needsNewLot = !baselineApplied && counted && !stale && varianceQty > pendingQty;
+      const deliveryInCount = !baselineApplied && counted && !stale && varianceQty > 0 && pendingQty > 0;
+      const needsShortage = !baselineApplied && counted && !stale && varianceQty < 0;
       const showLot = showSystem || needsNewLot || deliveryInCount || needsShortage;
       const unbatchedGap = needsShortage
         ? unbatchedShortageQty(
@@ -2104,6 +2114,8 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false, r
   );
   return {
     ...session,
+    opening_balance_applied: baselineApplied,
+    can_set_opening_balance: role === "admin" && isWarehouseBaselineCount(session) && session.status === "submitted",
     ...(reviewCounted ? { review_token: countedReviewToken(itemRows) } : {}),
     items,
     item_count: items.length,
@@ -2114,10 +2126,10 @@ function serializeStocktakeSession(session, { role = "", revealSystem = false, r
     discrepancy_count: discrepancyItems.length,
     conflict_count: comparable.filter((row) => row.conflict_status === "recount_required").length,
     open_variance_qty: ["submitted", "approved", "applied", "recount_required"].includes(session.status)
-      ? openVarianceQty
+      ? (baselineApplied ? 0 : openVarianceQty)
       : null,
     open_variance_value: ["submitted", "approved", "applied", "recount_required"].includes(session.status)
-      ? openVarianceValue
+      ? (baselineApplied ? 0 : openVarianceValue)
       : null,
     created_by_name: resolveAuditActor({ userId: session.created_by_user_id }),
     submitted_by_name: resolveAuditActor({ userId: session.submitted_by_user_id }),
@@ -2187,10 +2199,10 @@ function listStocktakeSessions({ includeHistory = true } = {}) {
         : 0,
       last_saved_at: row.updated_at || row.started_at || row.created_at,
       open_variance_qty: ["submitted", "approved", "applied"].includes(row.status)
-        ? Number(row.open_variance_qty || 0)
+        ? (row.applied_transaction_id === WAREHOUSE_BASELINE_TRANSACTION ? 0 : Number(row.open_variance_qty || 0))
         : null,
       open_variance_value: ["submitted", "approved", "applied"].includes(row.status)
-        ? roundCurrency(row.open_variance_value || 0)
+        ? (row.applied_transaction_id === WAREHOUSE_BASELINE_TRANSACTION ? 0 : roundCurrency(row.open_variance_value || 0))
         : null,
     }));
 }
@@ -3081,6 +3093,105 @@ function reviewStocktakeSession(sessionId, { decision, reason, userId, role }) {
   return getStocktakeSession(sessionId, { role: "admin" });
 }
 
+function holdOpeningSurplus(item, quantity, actor) {
+  const inserted = db.prepare(`
+    INSERT INTO inventory_batches (item_id, quantity_remaining, status, quarantined_reason, quarantined_at, quarantined_by_user_id)
+    VALUES (?, ?, 'quarantined', ?, CURRENT_TIMESTAMP, ?)
+  `).run(item.id, quantity, BASELINE_HOLD_REASON, actor.userId);
+  const batchId = Number(inserted.lastInsertRowid);
+  recordQuarantineEvent({
+    batch: { id: batchId, item_id: item.id, quantity_remaining: quantity },
+    actionType: "quarantine", reason: BASELINE_HOLD_REASON, actor,
+    previousStatus: "", newStatus: "quarantined", meta: { stocktake_session_id: 32 },
+  });
+  return [{ batch_id: batchId, quantity, expiry_date: null, unit_cost: 0 }];
+}
+
+function reduceOpeningBalance(item, shortage, batchesBefore) {
+  // Retire unbatched stock first. Preserve expired and quarantined units wherever
+  // possible so a quantity-only count cannot turn held stock into available stock.
+  const unbatched = Math.min(shortage, Math.max(0, item.quantity - batchesBefore));
+  let remaining = shortage - unbatched;
+  const lots = listWriteOffBatches(item.id).sort((a, b) =>
+    Number(a.expired || a.quarantined) - Number(b.expired || b.quarantined));
+  const allocations = [];
+  for (const lot of lots) {
+    if (!remaining) break;
+    const quantity = Math.min(remaining, lot.available);
+    allocations.push({ batch_id: lot.batch_id, quantity, expiry_date: lot.expiry_date, unit_cost: lot.unit_cost });
+    remaining -= quantity;
+  }
+  if (remaining) throw HttpError(409, `Reserved stock prevents setting the opening balance for ${item.item_name}.`);
+  consumeAllocatedBatches(allocations);
+  return allocations;
+}
+
+function applyWarehouseOpeningBalance(sessionId, actor) {
+  if (actor.role !== "admin") throw HttpError(403, "Only an administrator can set the warehouse opening balance.");
+  const transactionId = WAREHOUSE_BASELINE_TRANSACTION;
+  const applied = db.transaction(() => {
+    const session = db.prepare("SELECT * FROM inventory_stocktake_sessions WHERE id = ?").get(sessionId);
+    if (!isWarehouseBaselineCount(session)) throw HttpError(409, "This action is only available for warehouse count #32.");
+    if (session.status === "applied" && session.applied_transaction_id === transactionId) return false;
+    if (session.status !== "submitted") throw HttpError(409, "Only the submitted warehouse count can set the opening balance.");
+    if (session.submitted_by_user_id === actor.userId && otherActiveAdminExists(actor.userId)) {
+      throw HttpError(403, "Another administrator must approve this count.");
+    }
+    const lines = db.prepare("SELECT * FROM inventory_stocktake_session_items WHERE session_id = ? ORDER BY id").all(sessionId);
+    if (lines.length !== 140 || lines.some(line => line.left_unchanged || line.conflict_status === "recount_required" ||
+      !Number.isSafeInteger(line.physical_quantity) || line.physical_quantity < 0 ||
+      line.variance !== line.physical_quantity - line.expected_quantity)) {
+      throw HttpError(409, "The opening balance requires all 140 verified warehouse quantities.");
+    }
+    const conflicts = collectStocktakeConflicts(lines);
+    if (conflicts.length) {
+      throw HttpError(409, `Stock changed after the count for ${conflicts.map(row => row.item_name || "a missing item").join(", ")}. Review these items before setting the opening balance.`);
+    }
+    const pending = loadPendingShipmentsByCatalogueId();
+    for (const line of lines) {
+      const item = db.prepare("SELECT * FROM inventory WHERE id = ?").get(line.inventory_id);
+      if (item.stock_scope !== "ocs" || item.owner_doctor_id != null || item.archived_at || item.item_kind === "service") {
+        throw HttpError(409, "The count includes an item outside the active warehouse.");
+      }
+      if (line.physical_quantity < reservedQuantityForItem(item.id)) {
+        throw HttpError(409, `Resolve the active reservation for ${item.item_name} before setting its opening balance.`);
+      }
+      if (!line.variance) continue;
+      if (line.variance > 0 && pending.has(item.id)) {
+        throw HttpError(409, `Check the pending delivery for ${item.item_name} before counting these extra units as opening stock.`);
+      }
+      const batchesBefore = batchQuantityTotal(item.id);
+      const quantity = Math.abs(line.variance);
+      const surplus = line.variance > 0;
+      const allocations = surplus ? holdOpeningSurplus(item, quantity, actor) : reduceOpeningBalance(item, quantity, batchesBefore);
+      updateInventoryQuantity(item.id, line.physical_quantity);
+      assertStocktakeOnHand(item.id, { quantityBefore: item.quantity, batchesBefore });
+      const movementId = recordOpsMovement({
+        itemId: item.id, movementType: surplus ? "in" : "out", quantity,
+        previousQuantity: item.quantity, nextQuantity: line.physical_quantity,
+        actionType: "adjustment", note: "Warehouse opening balance from count #32", userId: actor.userId,
+        skipPublish: true, valuationBasis: "opening_balance",
+        meta: actorMeta(actor, {
+          stocktake_session_id: sessionId, reference_type: "stocktake_session", reference_id: sessionId,
+          transaction_id: transactionId, valuation_basis: "opening_balance", allocations,
+          previous_quantity: item.quantity, counted_quantity: line.physical_quantity,
+          unbatched_quantity: quantity - allocations.reduce((sum, lot) => sum + lot.quantity, 0),
+        }),
+      });
+      recordMovementAllocations(movementId, allocations);
+    }
+    db.prepare(`
+      UPDATE inventory_stocktake_sessions SET status = 'applied', reviewed_by_user_id = ?, reviewed_at = CURRENT_TIMESTAMP,
+        review_reason = 'Verified warehouse opening balance', applied_by_user_id = ?, applied_at = CURRENT_TIMESTAMP,
+        applied_transaction_id = ?, movement_id_watermark = (SELECT COALESCE(MAX(id), 0) FROM inventory_movements),
+        updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(actor.userId, actor.userId, transactionId, sessionId);
+    return true;
+  }).immediate();
+  if (applied) publishInventoryResyncBroadcast({ reason: "stocktake_applied" });
+  return { session: getStocktakeSession(sessionId, { role: "admin" }), idempotent: !applied };
+}
+
 function applyStocktakeSession(sessionId, userId, actor = {}) {
   const reveal = { role: actor.role || "admin" };
   const fromReview = Boolean(actor.fromReview);
@@ -3382,6 +3493,7 @@ module.exports = {
   HttpError,
   WRITE_OFF_REASONS,
   applyExceptionalCorrection,
+  applyWarehouseOpeningBalance,
   applyStocktakeSession,
   assertBatchBalance,
   batchQuantityTotal,

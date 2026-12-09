@@ -4,6 +4,9 @@ const { db } = require("../db");
 const { resolveAuditActor } = require("./auditActor");
 const { publishInventoryChange } = require("./inventoryRealtime");
 
+const { getTodayLocal } = require("./utils");
+const BASELINE_HOLD_REASON = "Warehouse opening balance #32. Verify the counted lot's expiry and unit cost before release.";
+
 function HttpError(status, message, extra = {}) {
   return Object.assign(new Error(message), { status, extra });
 }
@@ -162,6 +165,10 @@ function releaseBatchQuarantine({
   if (!isQuarantinedStatus(batch.status)) {
     return { batch, idempotent: true };
   }
+  if (batch.quarantined_reason === BASELINE_HOLD_REASON &&
+      (!(batch.unit_cost > 0) || (!batch.is_non_expiring && (!batch.expiry_date || batch.expiry_date < getTodayLocal())))) {
+    throw HttpError(409, "Verify the opening lot's unit cost and valid expiry or non-expiring status before release.");
+  }
   const updated = db
     .prepare(
       `
@@ -194,6 +201,8 @@ function releaseBatchQuarantine({
 }
 
 module.exports = {
+  BASELINE_HOLD_REASON,
+  recordQuarantineEvent,
   isQuarantinedStatus,
   quarantineBatch,
   releaseBatchQuarantine,

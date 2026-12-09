@@ -40,6 +40,7 @@ const {
 } = require("../lib/treatmentSupplies");
 const {
   applyStocktakeSession,
+  applyWarehouseOpeningBalance,
   cancelStocktakeSession,
   bulkReleaseShipment,
   closeShipmentIfIdle,
@@ -4966,6 +4967,20 @@ router.post("/stocktake/sessions/:id/review", (req, res) => {
       role: req.auth.role,
     });
     return res.json({ session });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    throw error;
+  }
+});
+
+router.post("/stocktake/sessions/:id/opening-balance", (req, res) => {
+  ensureInfrastructure();
+  if (req.auth.role !== "admin") return res.status(403).json({ error: "Administrator approval is required." });
+  if (req.body?.confirm !== true) return res.status(400).json({ error: "Confirm setting the warehouse opening balance." });
+  try {
+    return res.json(applyWarehouseOpeningBalance(Number(req.params.id), {
+      userId: req.auth.id, role: req.auth.role, displayName: req.auth.full_name || req.auth.username,
+    }));
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: error.message });
     throw error;
