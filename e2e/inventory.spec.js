@@ -1918,6 +1918,8 @@ test.describe("Inventory workflow", () => {
     await expect(quantity).toHaveCount(1);
     const itemLabel = await quantity.getAttribute("aria-label");
     await quantity.fill("invalid");
+    await page.getByRole("tab", { name: "Stock Count" }).click();
+    await expect(quantity).toHaveValue("invalid");
     await page.getByRole("button", { name: "New stock count" }).click();
     await expect(page.getByRole("alert")).toContainText("Enter a whole number");
     await expect(page).toHaveURL(sessionUrl);

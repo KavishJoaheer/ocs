@@ -4555,7 +4555,7 @@ function InventoryContent() {
               role="tab"
               aria-selected={logisticsTab === tab.id}
               aria-current={logisticsTab === tab.id ? "page" : undefined}
-              onClick={() => openInventorySection(tab.id)}
+              onClick={() => { if (tab.id !== logisticsTab) openInventorySection(tab.id); }}
               className={`inline-flex min-h-11 shrink-0 snap-start items-center justify-center gap-1 rounded-full px-3 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2d8f98] ${
                 logisticsTab === tab.id
                   ? "bg-[#2d8f98] text-white shadow-sm"
