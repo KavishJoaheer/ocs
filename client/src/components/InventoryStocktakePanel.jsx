@@ -1,12 +1,11 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { ClipboardCheck } from "lucide-react";
+import { Plus } from "lucide-react";
 import toast from "react-hot-toast";
 import SectionCard from "./SectionCard.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import { api } from "../lib/api.js";
 import { useAuth } from "../hooks/useAuth.jsx";
 import { useIsMobile, DENSE_TABLE_BREAKPOINT } from "../hooks/useIsMobile.js";
-import { cx } from "../lib/utils.js";
 import { canCountStocktake, canReviewStocktake, withOperationalOverride } from "../lib/inventoryAccess.js";
 import StocktakeEntry from "./StocktakeEntry.jsx";
 import { ShipmentHold, ShortageFields, SurplusLotFields } from "./StocktakeLineDetails.jsx";
@@ -70,7 +69,7 @@ function countStatusLabel(status) {
   }[status] || status;
 }
 
-function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApplied, sessions = [], requestedStatus = "", requestedSessionId = "", afterStart = null }) {
+function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApplied, sessions = [], requestedSessionId = "", choosingLocation, onNavigate, countSummary }) {
   const { user } = useAuth();
   const canCount = canCountStocktake(user);
   const canReview = canReviewStocktake(user);
@@ -81,6 +80,10 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const [historyQuery, setHistoryQuery] = useState("");
   const [sheetQuery, setSheetQuery] = useState("");
   const [scopePreview, setScopePreview] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [showRecord, setShowRecord] = useState(false);
+  const [detailsDirty, setDetailsDirty] = useState(false);
   const [active, setActive] = useState(null);
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -129,8 +132,8 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const scopeChosen = Boolean(scope);
   const historyQueryText = historyQuery.trim().toLowerCase();
   const historyMatches = useMemo(() => {
-    if (!historyStatus && !historyQueryText) return [];
     return (sessions || []).filter((session) => {
+      if (!isClosedSession(session.status)) return false;
       if (historyStatus && String(session.status) !== historyStatus) return false;
       if (!historyQueryText) return true;
       const haystack = [
@@ -149,6 +152,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   }, [sessions, historyStatus, historyQueryText]);
 
   useEffect(() => {
+    setLoadError("");
     if (!scopeChosen) {
       setScopePreview(null);
       return undefined;
@@ -166,29 +170,30 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
       .then((payload) => {
         if (!cancelled) setScopePreview(payload);
       })
-      .catch(() => {
-        if (!cancelled) setScopePreview(null);
+      .catch((error) => {
+        if (!cancelled) setLoadError(error.message || "Could not load the location.");
       });
     return () => {
       cancelled = true;
     };
-  }, [scope, fullCatalogue, scopeChosen, isBagScope, bagDoctorId]);
+  }, [scope, fullCatalogue, scopeChosen, isBagScope, bagDoctorId, retry]);
 
   useEffect(() => {
-    if (!requestedStatus) return;
-    const match = (sessions || []).find((session) => session.status === requestedStatus);
-    if (match) void openSession(match.id);
-    // Only react to summary-card selection; do not re-open on session polling.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestedStatus]);
-
-  useEffect(() => {
-    const id = Number(requestedSessionId || 0);
-    if (!id) return;
-    void openSession(id);
-    // Open the count named in the link once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestedSessionId]);
+    if (!requestedSessionId) return;
+    let current = true;
+    setLoadError("");
+    api.get(`/inventory/stocktake/sessions/${encodeURIComponent(requestedSessionId)}`)
+      .then(({ session }) => {
+        if (!current) return;
+        setActive(session);
+        setReviewMismatchesOnly(session.status === "submitted" && canReview && session.discrepancy_count > 0);
+        setLastSavedAt(session.last_saved_at || "");
+      })
+      .catch((error) => {
+        if (current) setLoadError(error.message || "Could not open this count.");
+      });
+    return () => { current = false; };
+  }, [requestedSessionId, canReview, retry]);
 
   async function startStocktakeSession({ confirmAll = false } = {}) {
     if (!scopeChosen) return;
@@ -205,13 +210,14 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
         expected_item_count: scopePreview?.item_count ?? scopedItems.length,
         scope_token: scopePreview?.scope_token,
       });
-      setActive(payload.session);
-      setLastSavedAt(payload.session?.last_saved_at || "");
-      setConfirmFullOpen(false);
-      setSheetQuery("");
-      setRejectOpen(false);
+      onNavigate({ sessionId: payload.session.id });
       toast.success("Stock count started. Enter the quantities on the shelf.");
     } catch (error) {
+      if (error.status === 409) {
+        setConfirmFullOpen(false);
+        setScopePreview(null);
+        setRetry((value) => value + 1);
+      }
       toast.error(error.message || "Could not start the stock count.");
     } finally {
       setCreating(false);
@@ -220,19 +226,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
 
   async function createSession() {
     await startStocktakeSession();
-  }
-
-  async function openSession(id) {
-    try {
-      const payload = await api.get(`/inventory/stocktake/sessions/${id}`);
-      setActive(payload.session);
-      setReviewMismatchesOnly(payload.session?.status === "submitted" && canReview && payload.session?.discrepancy_count > 0);
-      setLastSavedAt(payload.session?.last_saved_at || "");
-      setSheetQuery("");
-      setRejectOpen(false);
-    } catch (error) {
-      toast.error(error.message || "Could not open this session.");
-    }
   }
 
   function isClosedSession(status) {
@@ -244,7 +237,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     setSaving(true);
     try {
       await api.post(`/inventory/stocktake/sessions/${active.id}/cancel`);
-      setActive(null);
+      onNavigate({});
       setCancelOpen(false);
       toast.success("Stock count cancelled. Stock was not changed.");
       await onApplied?.();
@@ -317,7 +310,8 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
     try {
       const payload = await api.patch(`/inventory/stocktake/sessions/${active.id}/new-lots`, { lines });
       setActive(payload.session);
-      toast.success("New lot details saved.");
+      setDetailsDirty(false);
+      toast.success("Count details saved.");
     } catch (error) {
       toast.error(error.message || "Could not save new lot details.");
       throw error;
@@ -380,6 +374,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   }
 
   function updateSurplus(id, patch) {
+    setDetailsDirty(true);
     setActive((current) => ({
       ...current,
       items: current.items.map((row) => (row.id === id ? { ...row, ...patch } : row)),
@@ -398,8 +393,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   );
   const canEditCounts = Boolean(canCount && active && ["draft", "in_progress", "recount_required"].includes(active.status));
   const total = Number(active?.item_count || rows.length);
-  const countingTotal = Math.max(total - leftUnchangedCount, countedNow);
-  const progress = countingTotal ? Math.round((countedNow / countingTotal) * 100) : 0;
   const surplusRows = rows.filter((line) => line.needs_new_lot && !line.left_unchanged);
   const canEditNewLots = Boolean(
     (canCount || canReview) && active && ["draft", "in_progress", "recount_required", "submitted", "approved"].includes(active.status),
@@ -422,32 +415,67 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
   const sheetColumnCount = 2 + (submitted ? 5 : 0) + (recountRequired ? 1 : 0);
   const overlapping = scopeChosen && scopePreview?.open_session;
   const resume = overlapping && (sessions.find((entry) => entry.id === overlapping.id) || overlapping);
-  const resumeLabel = resume?.status === "recount_required" && resume.conflict_count
-    ? `Recount ${resume.conflict_count} items`
-    : ["approved", "submitted"].includes(resume?.status) ? "View count" : "Resume count";
+  const openCounts = sessions.filter((entry) => !isClosedSession(entry.status));
+  const activeLocation = sessions.find((entry) => entry.id === active?.id)?.folder_name ||
+    (active?.owner_doctor_id
+      ? `${bagDoctors.find((doctor) => doctor.id === active.owner_doctor_id)?.full_name || "Doctor"}'s bag`
+      : active?.folder_id ? stockFolders.find((folder) => folder.id === active.folder_id)?.name : "All OCS folders");
+  const collapsedRecord = active && (isClosedSession(active.status) || (!canReview && submitted));
+  const recordMessage = {
+    cancelled: "This count was cancelled. It made no changes to stock.",
+    rejected: "The administrator rejected this count. It made no changes to stock.",
+    applied: "This count has been recorded in stock.",
+    submitted: "Sent to the administrator for review.",
+    approved: "Approved. The administrator can now record the differences.",
+  }[active?.status];
+  const primary = "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-[#23797f] px-4 text-sm font-semibold text-white disabled:opacity-50";
+  const secondary = "inline-flex min-h-11 items-center justify-center rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700";
+  const showHome = !requestedSessionId && !choosingLocation;
+  async function leaveRecord(options) {
+    if (detailsDirty) {
+      try { await saveNewLots(); } catch { return; }
+    }
+    onNavigate(options);
+  }
+  function openLabel(entry) {
+    if (entry.status === "recount_required" && canCount) {
+      return entry.conflict_count ? `Recount ${entry.conflict_count} ${entry.conflict_count === 1 ? "item" : "items"}` : "Recount items";
+    }
+    if (["submitted", "approved"].includes(entry.status)) return canReview ? "Review count" : "View count";
+    return canCount ? "Continue count" : "View count";
+  }
+
   return (
     <>
-    <SectionCard
-      title="Stock Count"
-      subtitle={active ? undefined : "Choose a warehouse category or a doctor’s bag to start or resume a count."}
-      actions={
-        !active && <span className="inline-flex items-center gap-1.5 rounded-2xl bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-700">
-          <ClipboardCheck className="size-3.5" />
-          Count history
-        </span>
-      }
-    >
-      {active && !canEditCounts ? (
-        <button
-          type="button"
-          onClick={() => setActive(null)}
-          className="mb-3 text-sm font-semibold text-[#2d8f98]"
-        >
-          All counts
-        </button>
-      ) : !active ? (
-      <>
-      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
+    <SectionCard title={choosingLocation ? "Where are you counting?" : undefined}>
+      {loadError && <div role="alert" className="mb-3 text-sm text-rose-800">{loadError} <button type="button" className={secondary} onClick={() => setRetry((value) => value + 1)}>Try again</button></div>}
+      {requestedSessionId && !active && <>
+        {!loadError && <p role="status">Opening count…</p>}
+        {loadError && <button type="button" className={secondary} onClick={() => onNavigate({})}>All counts</button>}
+      </>}
+      {showHome && <div className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div><h3 className="font-semibold text-slate-900">Open counts</h3>
+            {!openCounts.length && <p className="mt-1 text-sm text-slate-600">No counts are open.</p>}
+            {!canCount && <p className="mt-1 text-sm text-slate-600">Operators count stock. Administrators review submitted counts.</p>}
+          </div>
+          <button type="button" className={canCount ? primary : secondary} onClick={() => onNavigate({ newCount: true })}>
+            {canCount && <Plus className="size-4" />}{canCount ? "New stock count" : "Emergency operational override"}
+          </button>
+        </div>
+        {openCounts.length > 0 && <ul className="divide-y divide-slate-200">
+          {openCounts.map((entry) => <li key={entry.id}>
+            <button type="button" onClick={() => onNavigate({ sessionId: entry.id })}
+              className="flex min-h-14 w-full flex-wrap items-center justify-between gap-2 py-3 text-left">
+              <span><strong className="block text-sm text-slate-900">{entry.folder_name}</strong>
+                <span className="text-xs text-slate-600">Count #{entry.id} · {countStatusLabel(entry.status)}</span></span>
+              <span className="text-sm font-semibold text-[#23797f]">{openLabel(entry)}</span>
+            </button>
+          </li>)}
+        </ul>}
+      </div>}
+      {choosingLocation && !requestedSessionId && <>
+      <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-end">
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
           Location
           <select
@@ -479,54 +507,23 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
             ) : null}
           </select>
         </label>
-        {canCount ? (
-          <button
-            type="button"
-            disabled={creating || !scopeChosen || !scopePreview?.scope_token}
-            onClick={resume ? () => openSession(resume.id) : createSession}
-            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#2d8f98] px-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
-          >
-            {resume ? resumeLabel : "Start Stock Count"}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setOverrideOpen(true)}
-            className="inline-flex min-h-11 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 px-3 text-sm font-semibold text-rose-800"
-          >
-            Emergency operational override
-          </button>
-        )}
+        <button type="button" className={primary}
+          disabled={creating || !scopePreview?.scope_token || (!resume && !scopePreview?.item_count)}
+          onClick={resume ? () => onNavigate({ sessionId: resume.id }) : canCount ? createSession : () => setOverrideOpen(true)}>
+          {resume ? openLabel(resume) : canCount ? "Start stock count" : "Emergency operational override"}
+        </button>
       </div>
-      <div className="mb-4 rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-700">
-        <p>Scope: <strong>{selectedFolderName}</strong></p>
-        <p>Items in scope: <strong>{scopeChosen ? (scopePreview ? scopePreview.item_count : "…") : "Choose a location"}</strong></p>
-        <p>Counter / assignee: <strong>{user?.full_name || user?.username || "You"}</strong></p>
-        {resume ? (
-          <p className="mt-2">Count #{resume.id} · {resume.doctor_name || resume.folder_name || "Warehouse"} · {countStatusLabel(resume.status)}
-            {resume.counted_count != null && ` · ${Math.max(0, resume.item_count - resume.counted_count - (resume.left_unchanged_count || 0))} uncounted`}
-          </p>
-        ) : scope === "all" ? (
-          <p className="mt-2 font-semibold text-amber-800">
-            All OCS folders will be counted ({scopePreview?.item_count ?? scopedItems.length} items). Confirm before starting a full-catalogue session.
-          </p>
-        ) : isBagScope ? (
-          <p className="mt-2 font-semibold text-amber-800">
-            {selectedFolderName} will be counted ({scopePreview?.item_count ?? 0} items). Confirm before starting a bag count.
-          </p>
-        ) : !scopeChosen ? (
-          <p className="mt-2 text-slate-500">Choose a warehouse folder, all folders, or a doctor bag before starting.</p>
-        ) : null}
-      </div>
-      {afterStart}
-      {!canCount ? (
-        <p className="mb-4 text-sm text-slate-600">
-          Operators start and submit a stock count. Administrators compare this count with the last recorded count before approving.
-        </p>
-      ) : null}
-
-      {sessions.length ? (
-        <div className="mb-4 space-y-2">
+      {scopeChosen && !loadError && <p role="status" className="mb-3 text-sm text-slate-600">
+        {!scopePreview ? "Checking location…" : resume
+          ? `Count #${resume.id} already covers stock here. Open it or choose another location.`
+          : scopePreview.item_count ? `${scopePreview.item_count} items in ${selectedFolderName}.` : "There are no stock items at this location."}
+      </p>}
+      <button type="button" className="min-h-11 text-sm font-semibold text-[#23797f]" onClick={() => onNavigate({})}>All counts</button>
+      </>}
+      {showHome && sessions.some((entry) => isClosedSession(entry.status)) && (
+        <details className="mt-5 border-t border-slate-200 pt-2">
+          <summary className="cursor-pointer py-3 text-sm font-semibold text-slate-700">Past counts</summary>
+          <div className="space-y-2">
           <div className="flex flex-col gap-2 sm:flex-row">
             <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
               Count status
@@ -536,10 +533,6 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
                 className="min-h-11 rounded-xl border border-slate-200 px-3 py-2 text-sm font-normal normal-case text-slate-800"
               >
                 <option value="">Filter by status</option>
-                <option value="in_progress">In progress</option>
-                <option value="recount_required">Recount required</option>
-                <option value="submitted">Awaiting approval</option>
-                <option value="approved">Approved</option>
                 <option value="applied">Completed</option>
                 <option value="rejected">Rejected</option>
                 <option value="cancelled">Cancelled</option>
@@ -555,19 +548,14 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
               />
             </label>
           </div>
-          {!historyStatus && !historyQueryText ? (
-            <p className="text-sm text-slate-500">Previous counts stay hidden until you filter.</p>
-          ) : historyMatches.length ? (
+          {historyMatches.length ? (
             <div className="space-y-2">
               {historyMatches.slice(0, 12).map((session) => (
                 <button
                   key={session.id}
                   type="button"
-                  onClick={() => openSession(session.id)}
-                  className={cx(
-                    "flex min-h-11 w-full flex-col rounded-2xl border px-3 py-2 text-left text-xs sm:flex-row sm:items-center sm:justify-between",
-                    String(active?.id) === String(session.id) ? "border-[#2d8f98] bg-[#ecf8f7]" : "border-slate-200 text-slate-600",
-                  )}
+                  onClick={() => onNavigate({ sessionId: session.id })}
+                  className="flex min-h-11 w-full flex-col rounded-xl border border-slate-200 px-3 py-2 text-left text-xs text-slate-600 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <span className="font-semibold">
                     Count #{session.id} · {session.folder_name || "All OCS folders"} · {countStatusLabel(session.status)}
@@ -582,39 +570,45 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
           ) : (
             <p className="text-sm text-slate-500">No counts match this filter.</p>
           )}
+          </div>
+        </details>
+      )}
+      {showHome && countSummary && <details className="mt-4 border-t pt-2">
+        <summary className="cursor-pointer py-3 text-sm font-semibold">Count activity</summary>{countSummary}
+      </details>}
+      {active && !canEditCounts && <div className="mb-4 space-y-3">
+        <h3 className="text-lg font-semibold text-slate-900">Count #{active.id} · {countStatusLabel(active.status)}</h3>
+        <p className="text-sm text-slate-600">{activeLocation} · {countedNow} of {total} counted</p>
+        {recordMessage && <p className="text-sm text-slate-800">{recordMessage}</p>}
+        {active.status === "rejected" && active.review_reason && <p className="text-sm text-slate-600">{active.review_reason}</p>}
+        <div className="flex flex-wrap gap-2">
+          {canCount && <button type="button" disabled={saving} className={primary} onClick={() => leaveRecord({ newCount: true })}><Plus className="size-4" />New stock count</button>}
+          <button type="button" disabled={saving} className={secondary} onClick={() => leaveRecord({})}>All counts</button>
         </div>
-      ) : null}
-      </>
-      ) : null}
-
+        {collapsedRecord && <button type="button" aria-expanded={showRecord}
+          className="min-h-11 text-sm font-semibold text-[#23797f]" onClick={() => setShowRecord(!showRecord)}>
+          {showRecord ? "Hide count details" : "View count details"}
+        </button>}
+      </div>}
       {active?.status === "submitted" && canReview && (!shortageReady || !surplusLotsReady) ? <p className="mb-3 text-sm font-semibold text-amber-800">Review the outstanding differences before recording stock.</p> : null}
-      {active?.status === "cancelled" ? (
-        <div className="mb-4 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
-          This count was cancelled. Saved numbers were kept for the record and stock was not changed.
-        </div>
-      ) : null}
 
       {recountRequired && !canEditCounts ? (
         <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
           <p className="font-semibold">Recount required</p>
           <p className="mt-1 text-xs">
-            Stock moved after this count. Recount the conflicted lines, then resubmit. Baseline, live quantity and the
-            latest movement time are shown only for those lines.
+            Stock moved during this count. An operator needs to count the flagged items again.
           </p>
         </div>
       ) : null}
 
       {canEditCounts ? (
         <StocktakeEntry key={active.id} session={active} setSession={setActive} isMobile={isMobile}
-          onClose={() => { setActive(null); setScopePreview(null); setScope(""); onApplied?.(); }}
+          location={activeLocation}
+          onClose={(options) => { onNavigate(options); onApplied?.(); }}
           onCancel={() => setCancelOpen(true)} onSubmitted={onApplied} />
-      ) : active ? (
+      ) : active && (!collapsedRecord || showRecord) ? (
         <div className="space-y-3">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Count #{active.id} · {countStatusLabel(active.status)} · {countedNow} of {countingTotal} ({progress}%)
-            {leftUnchangedCount > 0 ? ` · ${leftUnchangedCount} left unchanged` : ""}
-            {lastSavedAt ? ` · saved ${formatSavedAt(lastSavedAt)}` : ""}
-          </p>
+          {lastSavedAt && <p className="text-xs text-slate-500">Saved {formatSavedAt(lastSavedAt)}</p>}
           {saving ? <p className="text-xs text-slate-500" aria-live="polite">Saving progress…</p> : null}
           <label className="flex flex-col gap-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
             Find an item
@@ -927,9 +921,7 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
             Export
           </button>
         </div>
-      ) : (
-        <p className="text-sm text-slate-500">Start a Stock Count or open an earlier count from the list.</p>
-      )}
+      ) : null}
     </SectionCard>
     <ConfirmDialog
       open={cancelOpen}
@@ -974,9 +966,14 @@ function InventoryStocktakePanel({ folders = [], items = [], doctors = [], onApp
             },
             reason,
           ));
-          setActive(payload.session);
+          onNavigate({ sessionId: payload.session.id });
           toast.success("Emergency Stock Count started.");
         } catch (error) {
+          if (error.status === 409) {
+            setOverrideOpen(false);
+            setScopePreview(null);
+            setRetry((value) => value + 1);
+          }
           toast.error(error.message || "Could not start the stock count.");
         } finally {
           setCreating(false);

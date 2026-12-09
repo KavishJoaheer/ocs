@@ -2974,7 +2974,6 @@ function InventoryContent() {
   const headerActionsButtonRef = useRef(null);
   const [unpricedFromBags, setUnpricedFromBags] = useState(false);
   const [showUnpricedOnly, setShowUnpricedOnly] = useState(false);
-  const [stocktakeStatusFilter, setStocktakeStatusFilter] = useState("");
   const [showLowStockOnly, setShowLowStockOnly] = useState(false);
   const [showOutOfStockOnly, setShowOutOfStockOnly] = useState(false);
   const [showNearExpiryOnly, setShowNearExpiryOnly] = useState(false);
@@ -4518,13 +4517,24 @@ function InventoryContent() {
     }
   }
 
+  function openInventorySection(tab, { sessionId, newCount } = {}) {
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", tab);
+    next.delete("session");
+    next.delete("newCount");
+    if (sessionId) next.set("session", String(sessionId));
+    if (newCount) next.set("newCount", "1");
+    setLogisticsTab(tab);
+    setSearchParams(next);
+  }
+
   const inventoryNavigation = (
     <div className="relative w-full min-w-0 max-w-full overflow-hidden [contain:inline-size]">
           <label className="block sm:hidden">
             <span className="mb-1 block text-sm font-semibold text-slate-600">Inventory section</span>
             <select
               value={logisticsTab}
-              onChange={(event) => setLogisticsTab(event.target.value)}
+              onChange={(event) => openInventorySection(event.target.value)}
               className="min-h-12 w-full rounded-2xl border border-slate-200 bg-white px-4 text-base font-semibold text-slate-900 shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#2d8f98]"
             >
               {inventorySections.map((tab) => (
@@ -4545,7 +4555,7 @@ function InventoryContent() {
               role="tab"
               aria-selected={logisticsTab === tab.id}
               aria-current={logisticsTab === tab.id ? "page" : undefined}
-              onClick={() => setLogisticsTab(tab.id)}
+              onClick={() => openInventorySection(tab.id)}
               className={`inline-flex min-h-11 shrink-0 snap-start items-center justify-center gap-1 rounded-full px-3 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2d8f98] ${
                 logisticsTab === tab.id
                   ? "bg-[#2d8f98] text-white shadow-sm"
@@ -4600,8 +4610,8 @@ function InventoryContent() {
           onFilter={applyChaseFilter}
           onOpenIncoming={() => setLogisticsTab("shipments")}
           onOpenApproval={(status) => {
-            setLogisticsTab("count");
-            setStocktakeStatusFilter(status);
+            const session = data?.stocktake_sessions?.find((entry) => entry.status === status);
+            if (session) openInventorySection("count", { sessionId: session.id });
           }}
           onOpenUnpriced={() => {
             applyUnpricedFilter();
@@ -4795,7 +4805,7 @@ function InventoryContent() {
       {desktopWorkspace && canManageOcs ? inventoryNavigation : null}
       {desktopWorkspace && isDoctor ? <nav aria-label="Inventory location" className="flex gap-2">{[{ id: "my", label: "My bag" }, { id: "ocs", label: "OCS depot" }].map(scope => <button key={scope.id} type="button" aria-pressed={doctorContext === scope.id} onClick={() => handleDoctorContextChange(scope.id)} className="inline-flex min-h-11 items-center justify-center rounded-full border border-[#d5e4e1] bg-white px-4 text-sm font-semibold text-[#376168]">{scope.label}</button>)}</nav> : null}
       {desktopWorkspace && isDoctor && stockKind !== "services" ? <InventoryStockHealth scope={scopeLabel} counts={chaseCounts} filters={{ low: showLowStockOnly, out: showOutOfStockOnly, near: showNearExpiryOnly, missing: showMissingExpiryOnly, expired: showExpiredOnly }} onFilter={applyChaseFilter} loading={showScopeLoading} /> : null}
-      {renderMenuSummaries("hidden lg:block") || (isDoctor && !desktopWorkspace ? (
+      {(logisticsTab !== "count" && renderMenuSummaries("hidden lg:block")) || (isDoctor && !desktopWorkspace ? (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 md:gap-4">
           <SummaryCard
             title="My bag at or below par"
@@ -4853,14 +4863,7 @@ function InventoryContent() {
             key={isOperator && desktopWorkspace ? "warehouse" : "all"}
             workspace={isOperator && desktopWorkspace ? "inventory" : "all"}
             onOpenShipments={() => setLogisticsTab("shipments")}
-            onOpenCount={(sessionId) => {
-              setLogisticsTab("count");
-              if (!sessionId) return;
-              const next = new URLSearchParams(searchParams);
-              next.set("tab", "count");
-              next.set("session", String(sessionId));
-              setSearchParams(next);
-            }}
+            onOpenCount={(sessionId) => openInventorySection("count", { sessionId })}
             onOpenNeedsExpiry={() => applyChaseFilter("missing")}
             needsExpiryCount={chaseCounts.missing}
             needsExpiryItems={data?.missing_expiry_items || []}
@@ -4914,9 +4917,11 @@ function InventoryContent() {
             folders={folders}
             doctors={doctors}
             sessions={data?.stocktake_sessions || []}
-            requestedStatus={stocktakeStatusFilter}
+            key={searchParams.get("session") || (searchParams.get("newCount") === "1" ? "new" : "home")}
+            choosingLocation={searchParams.get("newCount") === "1"}
+            onNavigate={(options) => openInventorySection("count", options)}
             requestedSessionId={searchParams.get("session") || ""}
-            afterStart={renderMenuSummaries("lg:hidden")}
+            countSummary={isAdmin ? renderMenuSummaries("") : null}
             onApplied={() => load(undefined, undefined, { silent: true })}
           />
         </Suspense>

@@ -16,8 +16,10 @@ function awaitingDetails(line) {
     (line.needs_shortage && (!line.shortage_reason || (line.needs_shortage_cost && !(Number(line.shortage_unit_cost) > 0))));
 }
 
-export default function StocktakeEntry({ session, setSession, isMobile, onClose, onCancel, onSubmitted }) {
+export default function StocktakeEntry({ session, setSession, isMobile, location, onClose, onCancel, onSubmitted }) {
   const path = `/inventory/stocktake/sessions/${session.id}`;
+  const [listView, setListView] = useState(false);
+  const singleItem = isMobile || !listView;
   const [drafts, setDrafts] = useState({});
   const [details, setDetails] = useState({});
   const [review, setReview] = useState(null);
@@ -137,7 +139,7 @@ export default function StocktakeEntry({ session, setSession, isMobile, onClose,
     else if (toCount(line)) throw new Error("Enter the shelf quantity first.");
     const index = visible.findIndex((row) => row.id === line.id);
     const ordered = [...visible.slice(index + 1), ...visible.slice(0, index)];
-    const next = isMobile || conflicts.length
+    const next = singleItem || conflicts.length
       ? ordered.find((row) => toCount(row) && !skipped.includes(row.id)) || ordered.find(toCount)
       : visible[index + 1];
     if (next) {
@@ -176,6 +178,21 @@ export default function StocktakeEntry({ session, setSession, isMobile, onClose,
     });
   }
 
+  async function saveReviewDetails() {
+    if (!Object.keys(details).length) return;
+    const result = await api.patch(path + "/new-lots", { lines: editedDetails() });
+    setSession(result.session);
+    setDetails({});
+  }
+
+  function leave(options) {
+    return perform(async () => {
+      await saveDrafts();
+      await saveReviewDetails();
+      onClose(options);
+    });
+  }
+
   async function send() {
     const { session: submitted } = await api.post(path + "/submit", {
       finish_counted: uncounted > 0, review_token: review.review_token, review_lines: editedDetails(),
@@ -191,14 +208,23 @@ export default function StocktakeEntry({ session, setSession, isMobile, onClose,
       value={draftValue(line)} placeholder="Quantity"
       onChange={(event) => setDrafts({ ...drafts, [line.id]: event.target.value })}
       onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void perform(() => saveAndNext(line)); } }}
-      className={`${field} ${isMobile ? "w-full" : "w-28 text-right"}`} />;
+      className={`${field} ${singleItem ? "w-full" : "w-28 text-right"}`} />;
   }
 
   return <fieldset ref={root} disabled={busy} aria-busy={busy} className="min-w-0 space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div><p className="text-xs font-semibold text-slate-500">Stock count #{session.id}</p>
+      <div><p className="text-xs font-semibold text-slate-500">{location} · Count #{session.id}</p>
         <h3 className="text-lg font-semibold text-slate-900">{review ? "Review count" : conflicts.length ? `Recount ${conflicts.length} ${conflicts.length === 1 ? "item" : "items"}` : "Count the shelf"}</h3></div>
-      {!review && <button type="button" className={secondary} onClick={() => perform(async () => { await saveDrafts(); onClose(); })}>Save &amp; close</button>}
+      <div className="flex flex-wrap items-center gap-1">
+        <button type="button" className={secondary} onClick={() => leave({ newCount: true })}>New stock count</button>
+        <details className="relative">
+          <summary className="cursor-pointer rounded-xl px-3 py-3 text-sm font-semibold text-slate-600">Count options</summary>
+          <div className="absolute right-0 z-10 grid w-48 gap-1 rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+            <button type="button" className={secondary} onClick={() => leave({})}>Save &amp; close</button>
+            <button type="button" className="min-h-11 text-sm text-rose-700" onClick={onCancel}>Cancel count</button>
+          </div>
+        </details>
+      </div>
     </div>
     {error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-900">{error}</p>}
     {review ? <>
@@ -224,28 +250,26 @@ export default function StocktakeEntry({ session, setSession, isMobile, onClose,
       {referrals > 0 && <p className="text-sm text-slate-700">Admin will review {referrals} {referrals === 1 ? "unexplained difference" : "unexplained differences"} before recording stock.</p>}
       <div className="flex flex-wrap gap-2"><button type="button" className={primary} onClick={() => perform(send)}>{reviewBlocked ? "Open recount" : "Send for review"}</button>
         <button type="button" className={secondary} onClick={() => perform(async () => {
-          if (Object.keys(details).length) {
-            const result = await api.patch(path + "/new-lots", { lines: editedDetails() });
-            setSession(result.session);
-          }
-          setDetails({}); setReview(null); select(null);
+          await saveReviewDetails();
+          setReview(null); select(null);
         })}>Back to counting</button></div>
     </> : <>
       <p className="text-sm text-slate-600">{conflicts.length ? "Stock moved. Count these items again." : `${savedCount} of ${rows.length} counted`}</p>
       <label className="block text-sm font-medium text-slate-700">Find an item
         <input className={`${field} mt-1 w-full`} type="search" value={search} onChange={(e) => { setSearch(e.target.value); select(null); }} /></label>
-      {!visible.length ? <p>No matching items.</p> : isMobile ? <div className="space-y-3 rounded-2xl border border-slate-200 p-4">
+      {!visible.length ? <p>No matching items.</p> : singleItem ? <div className="max-w-xl space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
         <p className="text-lg font-semibold text-slate-900">{current.item_name}</p>
         <label className="block space-y-1 text-sm text-slate-700"><span>Shelf quantity{current.unit && ` (${current.unit})`}</span>{quantityInput(current)}</label>
-        <div className="flex flex-wrap gap-2"><button type="button" className={primary} onClick={() => perform(() => saveAndNext(current))}>Save &amp; next</button>
+        <div className="flex flex-wrap gap-2"><button type="button" className={primary} disabled={draftValue(current) === ""} onClick={() => perform(() => saveAndNext(current))}>Save &amp; next</button>
           {visible.length > 1 && <button type="button" className={secondary} onClick={() => skip(current)}>Skip for now</button>}</div>
       </div> : <div className="overflow-x-auto"><table className="w-full text-sm">
         <thead className="bg-slate-50 text-left"><tr><th className="p-2">Item</th><th className="p-2">Unit</th><th className="p-2 text-right">Shelf quantity</th></tr></thead>
         <tbody>{visible.map((line) => <tr key={line.id} className="border-b border-slate-100"><td className="p-2 font-medium">{line.item_name}</td><td className="p-2">{line.unit}</td><td className="p-2 text-right">{quantityInput(line)}</td></tr>)}</tbody>
       </table><p className="mt-2 text-xs text-slate-600">Press Enter to save and move to the next item.</p></div>}
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" className={isMobile ? secondary : primary} disabled={!savedCount && !Object.keys(drafts).length} onClick={() => perform(openReview)}>Review count</button>
-        <button type="button" className="min-h-11 px-2 text-sm text-rose-700" onClick={onCancel}>Cancel count</button>
+        <button type="button" className={singleItem ? secondary : primary} disabled={!savedCount && !Object.keys(drafts).length} onClick={() => perform(openReview)}>Review count</button>
+        {!isMobile && <button type="button" className="min-h-11 px-2 text-sm font-semibold text-[#23797f]"
+          onClick={() => setListView((value) => !value)}>{listView ? "One item at a time" : "Show as list"}</button>}
       </div>
     </>}
     {busy && <p role="status" className="text-sm text-slate-600">Saving…</p>}

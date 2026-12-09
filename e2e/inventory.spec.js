@@ -12,10 +12,6 @@ async function login(request, username) {
   return response.json();
 }
 
-async function showStockCount(page, sessionId) {
-  await page.getByLabel("Find a count").fill(String(sessionId));
-}
-
 async function injectStaffSession(page, token) {
   await page.addInitScript((authToken) => {
     window.localStorage.setItem("ocs_medecins_auth_token", authToken);
@@ -657,16 +653,17 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await showStockCount(page, session.id);
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
-    await expect(page.getByRole("button", { name: "Cancel count" })).toBeVisible();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
+    await expect(page.getByRole("button", { name: "New stock count" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Review count" })).toBeDisabled();
+    await page.getByRole("button", { name: "Show as list" }).click();
     const countedRow = page.locator("tr", { hasText: countedItem.item_name });
     await countedRow.getByRole("textbox").fill("3");
     await page.getByRole("button", { name: "Review count" }).click();
     await expect(page.getByText("1 counted · 1 skipped · 0 flagged")).toBeVisible();
     await page.getByRole("button", { name: "Send for review" }).click();
     await expect(page.getByText("Stock count sent for admin review.")).toBeVisible();
+    await page.getByRole("button", { name: "View count details" }).click();
     await expect(page.getByText("Left unchanged", { exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: "Cancel count" }).click();
@@ -676,7 +673,17 @@ test.describe("Inventory workflow", () => {
     await expect(page.getByText("Stock count cancelled. Stock was not changed.")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByRole("button", { name: new RegExp(`#${session.id}.*Cancelled`) })).toBeVisible();
+    await page.getByText("Past counts", { exact: true }).click();
+    await page.getByLabel("Find a count").fill(String(session.id));
+    await page.getByRole("button", { name: new RegExp(`#${session.id}.*Cancelled`) }).click();
+    await expect(page.getByRole("heading", { name: `Count #${session.id} · Cancelled` })).toBeVisible();
+    await expect(page.getByText(countedItem.item_name, { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "View count details" }).click();
+    await expect(page.getByText(countedItem.item_name, { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "New stock count" }).click();
+    await expect(page).not.toHaveURL(/session=/);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Where are you counting?" })).toBeVisible();
   });
 
   test("stock counting is completed through the inventory Stock Count UI", async ({ request, page }) => {
@@ -696,11 +703,10 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await showStockCount(page, session.id);
-    await expect(page.getByRole("button", { name: new RegExp(`#${session.id}`) })).toBeVisible({
+    await expect(page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) })).toBeVisible({
       timeout: 20_000,
     });
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
     await expect(page.getByText(item.item_name)).toBeVisible();
     const countInput = page.getByRole("textbox", { name: `Shelf quantity for ${item.item_name}` });
     await countInput.fill("3");
@@ -727,8 +733,7 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("combobox", { name: "Inventory section" }).selectOption("count");
-    await showStockCount(page, session.id);
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
     const qty = (index) => page.getByRole("textbox", { name: `Shelf quantity for ${items[index].item_name}` });
     await qty(0).pressSequentially("12");
     await expect(qty(0)).toHaveValue("12");
@@ -763,8 +768,9 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
+    await page.getByRole("button", { name: "New stock count" }).click();
     await page.getByRole("combobox", { name: "Location" }).selectOption({ label: a.folder_name });
-    await page.getByRole("button", { name: "Resume count" }).click();
+    await page.getByRole("button", { name: "Continue count" }).click();
     const first = page.getByRole("textbox", { name: `Shelf quantity for ${a.item_name}` });
     const second = page.getByRole("textbox", { name: `Shelf quantity for ${b.item_name}` });
     await first.fill("3");
@@ -833,8 +839,8 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await showStockCount(page, session.id);
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
+    await page.getByRole("button", { name: "View count details" }).click();
     await expect(page.getByText(/This count adds that delivery/i)).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("button", { name: "This was a delivery that was not received" })).toHaveCount(0);
   });
@@ -861,8 +867,7 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await showStockCount(page, session.id);
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
     await expect(page.getByLabel("New lot expiry")).toBeHidden();
     await page.getByRole("button", { name: "Review count" }).click();
     await expect(page.getByText("You counted 9. Recorded balance 4. 5 more.")).toBeVisible();
@@ -878,8 +883,8 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await showStockCount(page, session.id);
-    await page.getByRole("button", { name: new RegExp(`#${session.id}`) }).click();
+    await page.getByRole("button", { name: new RegExp(`#${session.id}\\b`) }).click();
+    await page.getByRole("button", { name: "View count details" }).click();
     const lot = page.locator("tr").filter({ hasText: "more than expected" });
     await expect(lot.getByLabel("New lot expiry")).toBeVisible({ timeout: 15_000 });
     await expect(lot.getByLabel("Supplier")).toBeVisible();
@@ -1894,9 +1899,9 @@ test.describe("Inventory workflow", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${STAFF_BASE}/inventory`);
     await page.getByRole("tab", { name: "Stock Count" }).click();
-    await expect(page.getByText(/usually 2–3 times per week, with no fixed days/i).filter({ visible: true })).toBeVisible();
-    await expect(page.getByText(/Completed in 7 days/i).filter({ visible: true })).toBeVisible();
-    const start = page.getByRole("button", { name: "Start Stock Count" });
+    await expect(page.getByText("Estimated count variance", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "New stock count" }).click();
+    const start = page.getByRole("button", { name: "Start stock count" });
     await expect(start).toBeDisabled();
     const location = page.getByRole("combobox", { name: "Location" });
     await expect(location.locator("option", { hasText: "Services" })).toHaveCount(0);
@@ -1905,6 +1910,28 @@ test.describe("Inventory workflow", () => {
     await start.click();
     await expect(page.getByRole("dialog").getByText(/blind stock count/i)).toBeVisible();
     await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+    await location.selectOption({ label: "Consumable" });
+    await start.click();
+    await expect(page).toHaveURL(/session=\d+/);
+    const sessionUrl = page.url();
+    const quantity = page.getByRole("textbox", { name: /^Shelf quantity for / });
+    await expect(quantity).toHaveCount(1);
+    const itemLabel = await quantity.getAttribute("aria-label");
+    await quantity.fill("invalid");
+    await page.getByRole("button", { name: "New stock count" }).click();
+    await expect(page.getByRole("alert")).toContainText("Enter a whole number");
+    await expect(page).toHaveURL(sessionUrl);
+    await quantity.fill("0");
+    await page.getByRole("button", { name: "New stock count" }).click();
+    await location.selectOption({ label: "Consumable" });
+    await page.getByRole("button", { name: "Continue count" }).click();
+    await expect(page).toHaveURL(sessionUrl);
+    await page.getByRole("button", { name: "Show as list" }).click();
+    await expect(page.getByRole("textbox", { name: itemLabel, exact: true })).toHaveValue("0");
+    await page.getByText("Count options", { exact: true }).click();
+    await page.getByRole("button", { name: "Cancel count" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel count" }).click();
+    await expect(page.getByRole("button", { name: "New stock count" })).toBeEnabled();
   });
 
   test("service items omit stock-only fields in the warehouse editor and details", async ({ request, page }) => {

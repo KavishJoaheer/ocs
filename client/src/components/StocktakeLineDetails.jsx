@@ -28,6 +28,15 @@ export function ShipmentHold({ line }) {
 }
 
 export function SurplusLotFields({ line, disabled, onChange }) {
+  if (disabled) {
+    const recorded = [
+      line.surplus_is_non_expiring ? "Does not expire" : line.surplus_expiry_date && `Expires ${formatIsoDate(line.surplus_expiry_date)}`,
+      line.surplus_supplier_name,
+      line.surplus_received_date && `Delivered ${formatIsoDate(line.surplus_received_date)}`,
+      line.surplus_unit_cost != null && `Rs ${Number(line.surplus_unit_cost).toFixed(2)} per unit`,
+    ].filter(Boolean);
+    return recorded.length ? <p className="text-sm text-slate-600">{recorded.join(" · ")}</p> : null;
+  }
   const extra = Number(line.variance || 0);
   const knownExtra = line.variance != null && extra > 0;
   const nonExpiring = Boolean(line.surplus_is_non_expiring);
@@ -100,6 +109,11 @@ export function SurplusLotFields({ line, disabled, onChange }) {
 }
 
 export function ShortageFields({ line, disabled, onChange }) {
+  if (disabled) {
+    return line.shortage_reason ? <p className="text-sm text-slate-600">
+      Recorded as {line.shortage_reason}{line.shortage_unit_cost != null && ` · Rs ${Number(line.shortage_unit_cost).toFixed(2)} per unit`}
+    </p> : null;
+  }
   const choices = [["wasted", "Wasted"], ["expired", "Expired"]];
   return (
     <div className="space-y-2 rounded-xl border border-rose-200 bg-white px-3 py-3">

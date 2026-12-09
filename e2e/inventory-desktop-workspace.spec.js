@@ -53,8 +53,7 @@ for (const role of ["doctor", "operator"]) {
         await expect(page).toHaveURL(/\/supply-requests\?compose=1/);
       } else {
         await page.getByRole("tab", { name: "Stock Count", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Start Stock Count", exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: "Start Stock Count", exact: true })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "New stock count", exact: true })).toBeEnabled();
       }
     });
   }
