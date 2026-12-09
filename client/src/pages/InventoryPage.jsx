@@ -4945,6 +4945,9 @@ function InventoryContent() {
                 Clear filters
               </button>
             ) : null}
+            <span className="w-28 shrink-0 whitespace-nowrap text-xs text-slate-500" role="status" aria-live="polite">
+              {showRefreshStatus && !showScopeLoading ? "Updating stock…" : ""}
+            </span>
           </div>
           {stockFiltersOpen && <div id="inventory-filters" className="flex flex-wrap items-center gap-2">
             {canManageOcs && !serviceOnlyView && renderMenuSummaries("w-full")}
@@ -5008,10 +5011,6 @@ function InventoryContent() {
             <span className="text-xs font-medium text-slate-500" aria-live="polite">
               Showing {sortedItems.length} of {viewItems.length}
             </span>
-            <span className="w-28 shrink-0 whitespace-nowrap text-xs text-slate-500" role="status" aria-live="polite">
-              {showRefreshStatus && !showScopeLoading ? "Updating stock…" : ""}
-            </span>
-
           </div>}
           {canManageOcs && stockReportsOpen && (!serviceOnlyView || isAdmin) && <div id="inventory-reports">
             {showScopeLoading ? <InventoryScopeLoading failed={scopeLoadFailed} onRetry={() => void load()} /> :
