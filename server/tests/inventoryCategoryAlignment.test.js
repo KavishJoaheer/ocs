@@ -138,7 +138,7 @@ test("category alignment moves warehouse and doctor rows without changing stock 
   const first = alignInventoryCategories();
   assert.ok(first.updated >= TARGET_ITEMS.length * 3);
   const activeDoctorCount = Number(db.prepare("SELECT COUNT(*) AS count FROM doctors WHERE deleted_at IS NULL").get().count);
-  assert.equal(first.inserted, 13 * (activeDoctorCount + 1));
+  assert.equal(first.inserted, 16 * (activeDoctorCount + 1));
   assert.equal(first.renamed, 3);
   assert.equal(first.conflicts, 0);
 
@@ -182,7 +182,20 @@ test("category alignment moves warehouse and doctor rows without changing stock 
     assert.equal(Number(row.selling_price), 25);
   }
 
+  for (const [name, category] of [["ZymaD - Vit D", "Oral Drugs"], ["Meftal P Syrup", "Pediatric Drugs"]]) {
+    const locations = db.prepare(`
+      SELECT i.stock_scope, i.owner_doctor_id, i.quantity, i.item_kind, f.name AS category
+      FROM inventory i JOIN inventory_folders f ON f.id = i.folder_id
+      WHERE i.item_name = ? AND i.archived_at IS NULL
+    `).all(name);
+    assert.equal(locations.length, activeDoctorCount + 1, name);
+    assert.equal(new Set(locations.map(row => row.owner_doctor_id)).size, activeDoctorCount + 1, name);
+    assert.ok(locations.some(row => row.stock_scope === "ocs" && row.owner_doctor_id === null), name);
+    assert.ok(locations.every(row => row.item_kind === "stock" && row.category === category && row.quantity === 0), name);
+  }
+
   const expectedServices = [
+    ["Anodesyn Ointment", 0],
     ["IM Ceftriaxone 1g + lidocaine", 1200],
     ["IV Solu-cortef 100MG (Hisone) (including cannulation)", 2000],
     ["Each next N/S 500ml", 500],

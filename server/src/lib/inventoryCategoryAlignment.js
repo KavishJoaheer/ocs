@@ -38,6 +38,17 @@ const CATEGORY_RULES = [
     folderName: "Consumable",
   },
   { itemName: "Sachet Monuril", folderName: "Oral Drugs", keepItemKind: true },
+  { itemName: "ZymaD - Vit D", folderName: "Oral Drugs", ensureEverywhere: true, respectArchivedMaster: true },
+  { itemName: "Meftal P Syrup", folderName: "Pediatric Drugs", ensureEverywhere: true, respectArchivedMaster: true },
+  {
+    itemName: "Anodesyn Ointment",
+    folderName: "Services",
+    itemKind: "service",
+    unit: "service",
+    ensureEverywhere: true,
+    respectArchivedMaster: true,
+    keepItemKind: true,
+  },
   ...oralDrugCatalogueAdditions.map(({ name, aliases }) => ({
     itemName: name,
     aliases,
